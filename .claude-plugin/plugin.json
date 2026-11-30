@@ -1,0 +1,10 @@
+{
+  "name": "usage-line",
+  "version": "0.1.0",
+  "description": "Configurable colored info row under the prompt: model, context, 5-hour and weekly usage and more; /usage-line toggles items",
+  "author": { "name": "sdcenter0", "url": "https://github.com/sdcenter0" },
+  "homepage": "https://github.com/sdcenter0/usage-line",
+  "repository": "https://github.com/sdcenter0/usage-line",
+  "license": "MIT",
+  "keywords": ["statusline", "usage", "rate-limits", "context"]
+}

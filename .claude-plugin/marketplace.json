@@ -1,0 +1,5 @@
+{
+  "name": "usage-line",
+  "owner": { "name": "sdcenter0" },
+  "plugins": [{ "name": "usage-line", "source": "./", "description": "Context, 5-hour and weekly usage under the Claude Code prompt" }]
+}

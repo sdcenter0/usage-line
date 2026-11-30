@@ -1,0 +1,5 @@
+# Your own item choice, written by /usage-line
+config.json
+.claude-plugin/types/
+.DS_Store
+*.log
