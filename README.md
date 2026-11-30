@@ -52,6 +52,14 @@ Or set items directly:
 
 Your choice applies at once and is saved in the mod's own store under your Claude Code configuration, so it holds across sessions and survives updates.
 
+Each command prints the full item list, with ✓ on the items shown:
+
+![Output of a /usage-line command](screenshots/command.png)
+
+That command gives a row with session stats in place of the token count:
+
+![A custom row with duration, turns, last reply and cache](screenshots/custom.png)
+
 ### Moving items with ctrl+↑ / ctrl+↓
 
 A mod can't bind keys of its own, so the move buttons use two existing app actions. To enable them, add these bindings to `~/.claude/keybindings.json`:
@@ -109,6 +117,14 @@ Presets:
 The `dev` preset adds the git branch, uncommitted files and unpushed commits:
 
 ![The dev preset](screenshots/dev.png)
+
+`minimal` keeps just the three bars:
+
+![The minimal preset](screenshots/minimal.png)
+
+`full` shows every item, wrapping onto a second line when the terminal is narrow:
+
+![The full preset](screenshots/full.png)
 
 The 5-hour and weekly items appear only when Claude Code reports plan limits (Pro and Max subscriptions). The git items read `git status` once a minute and after each turn.
 
