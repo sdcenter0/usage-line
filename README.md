@@ -1,10 +1,17 @@
-# usage-line
+<p align="center">
+  <img src="assets/banner.png" alt="Usage Line: context, 5-hour and weekly usage under the Claude Code prompt" width="900">
+</p>
 
-A Claude Code mod that adds one colored row under the prompt. It shows the model, the effort level, how full the context window is, and your 5-hour and weekly plan usage with reset countdowns. You pick what the row shows with `/usage-line`.
+# Usage Line
+
+A Claude Code mod that adds one colored row under the prompt. It shows the model, the effort level, how full the context window is, and your 5-hour and weekly plan usage with reset countdowns.
 
 ![The usage row under the Claude Code prompt](screenshots/default.png)
 
-Each bar turns yellow at 70% and red at 90%.
+- **See your limits at a glance.** Context, 5-hour and weekly bars turn yellow at 70% and red at 90%.
+- **Show what you need.** 22 items, from git branch to cache hit rate, and 4 presets.
+- **Configure it in place.** `/usage-line` opens a checklist above the prompt, and every change shows in the row at once.
+- **Keep your layout.** Your choice holds across sessions and survives updates of the mod.
 
 ## Install
 
@@ -24,9 +31,11 @@ claude plugin install usage-line --marketplace sdcenter0/usage-line
 
 In the desktop app, click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `sdcenter0/usage-line`, then **Add plugin**.
 
+If you already have a `statusLine` command, its output stays where it is, and the row is drawn under it.
+
 ## Configure
 
-`/usage-line` with no arguments opens a checklist above the prompt. Press `ctrl+x tab` (or click) to focus it, then:
+`/usage-line` with no arguments opens a checklist above the prompt. Press `ctrl+x tab` (or click) to focus it.
 
 ![The /usage-line checklist](screenshots/checklist.png)
 
@@ -34,7 +43,7 @@ In the desktop app, click **+** next to the prompt box, then **Plugins**, **Add 
 | --- | --- |
 | `↑` `↓` | select an item |
 | `enter` | show or hide it |
-| `ctrl+↑` `ctrl+↓` | move it left or right in the row (see below) |
+| `ctrl+↑` `ctrl+↓` | move it left or right in the row ([needs two key bindings](#moving-items-with-ctrl--ctrl)) |
 | `1`–`4` | apply a preset |
 | `n` / `p` | next / previous page |
 | `r` | reset to the default |
@@ -50,8 +59,6 @@ Or set items directly:
 /usage-line reset                 back to the default
 ```
 
-Your choice applies at once and is saved in the mod's own store under your Claude Code configuration, so it holds across sessions and survives updates.
-
 Each command prints the full item list, with ✓ on the items shown:
 
 ![Output of a /usage-line command](screenshots/command.png)
@@ -60,9 +67,11 @@ That command gives a row with session stats in place of the token count:
 
 ![A custom row with duration, turns, last reply and cache](screenshots/custom.png)
 
+Your choice is saved in the mod's own store under your Claude Code configuration folder.
+
 ### Moving items with ctrl+↑ / ctrl+↓
 
-A mod can't bind keys of its own, so the move buttons use two existing app actions. To enable them, add these bindings to `~/.claude/keybindings.json`:
+A mod can't bind keys of its own, so the move shortcuts use two existing app actions. To enable them, add these bindings to `~/.claude/keybindings.json`:
 
 ```json
 {
@@ -78,7 +87,25 @@ A mod can't bind keys of its own, so the move buttons use two existing app actio
 }
 ```
 
-You can also reorder without them by using `/usage-line order ...`.
+Without them, reorder with `/usage-line order ...`.
+
+## Presets
+
+Apply one with `/usage-line preset <name>`, or press `1`–`4` in the checklist.
+
+**`default`**: model, effort, context and plan limits (shown at the top of this page).
+
+**`minimal`**: just the three bars.
+
+![The minimal preset](screenshots/minimal.png)
+
+**`dev`**: git branch, uncommitted files and unpushed commits first, then the default items.
+
+![The dev preset](screenshots/dev.png)
+
+**`full`**: every item, wrapping onto a second line when the terminal is narrow.
+
+![The full preset](screenshots/full.png)
 
 ## Items
 
@@ -107,30 +134,26 @@ You can also reorder without them by using `/usage-line order ...`.
 | `cost` | session cost estimate | off |
 | `version` | Claude Code version | off |
 
-Presets:
+Notes:
 
-- `default`: model, context and plan limits
-- `minimal`: context, 5h and weekly only
-- `dev`: sandbox and git first, then the default items
-- `full`: everything
+- The 5-hour and weekly items appear only when Claude Code reports plan limits (Pro and Max subscriptions).
+- The context items appear after the first reply of a session.
+- The git items read `git status` once a minute and after each turn, and show only inside a git repository.
 
-The `dev` preset adds the git branch, uncommitted files and unpushed commits:
+## Update and uninstall
 
-![The dev preset](screenshots/dev.png)
+```sh
+claude plugin marketplace update usage-line
+claude plugin update usage-line@usage-line
+```
 
-`minimal` keeps just the three bars:
-
-![The minimal preset](screenshots/minimal.png)
-
-`full` shows every item, wrapping onto a second line when the terminal is narrow:
-
-![The full preset](screenshots/full.png)
-
-The 5-hour and weekly items appear only when Claude Code reports plan limits (Pro and Max subscriptions). The git items read `git status` once a minute and after each turn.
+```sh
+claude plugin uninstall usage-line@usage-line
+```
 
 ## Development
 
-Run it from a clone without installing:
+Run it from a clone without installing, and check it:
 
 ```sh
 claude --plugin-dir /path/to/usage-line
