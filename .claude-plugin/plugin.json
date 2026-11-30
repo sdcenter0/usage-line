@@ -6,5 +6,6 @@
   "homepage": "https://github.com/sdcenter0/usage-line",
   "repository": "https://github.com/sdcenter0/usage-line",
   "license": "MIT",
+  "icon": "./.claude-plugin/icon.png",
   "keywords": ["statusline", "usage", "rate-limits", "context"]
 }

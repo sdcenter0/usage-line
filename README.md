@@ -50,7 +50,7 @@ Or set items directly:
 /usage-line reset                 back to the default
 ```
 
-Your choice is saved in `config.json` in the mod's folder and applies at once.
+Your choice applies at once and is saved in the mod's own store under your Claude Code configuration, so it holds across sessions and survives updates.
 
 ### Moving items with ctrl+↑ / ctrl+↓
 

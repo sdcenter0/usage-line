@@ -2,8 +2,8 @@ import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 // A colored info row under the prompt, above the hint line: model, context and
 // the account's 5-hour and weekly windows, plus optional items. `/usage-line`
-// toggles the items; the choice is kept in `config.json` beside the mod, so
-// every session that loads this copy of the mod shows the same row.
+// toggles the items; the choice is kept in the mod's own store, so it holds
+// across sessions and survives updates of the mod.
 
 const LINE_REFRESH_MS = 60_000
 const LINE_BAR = 8
@@ -89,24 +89,21 @@ const findLimit = (limits: readonly SessionRateLimit[], kind: string) =>
 
 type Config = { shown: Shown; order: Item[] }
 
-// The saved choice and order, over the defaults; a missing or broken file
-// means defaults. Items the saved order lacks (new ones) go last.
+const CONFIG_KEY = 'config'
+
+// The saved choice and order, over the defaults; nothing saved, or a value of
+// the wrong shape, means defaults. Unknown item names are dropped.
 async function loadConfig($: EngineInterface): Promise<Config> {
   const shown = defaults()
   let order: Item[] = []
-  try {
-    const saved = JSON.parse(await $.fs.read(`${$.plugin.root}/config.json`)) as {
-      items?: Record<string, unknown>
-      order?: unknown
-    }
-    for (const [name, value] of Object.entries(saved.items ?? {})) {
+  const saved = (await $.store.get(CONFIG_KEY)) as { items?: unknown; order?: unknown } | undefined
+  if (saved?.items && typeof saved.items === 'object') {
+    for (const [name, value] of Object.entries(saved.items)) {
       if (isItem(name) && typeof value === 'boolean') shown[name] = value
     }
-    if (Array.isArray(saved.order)) {
-      order = saved.order.filter((name): name is Item => typeof name === 'string' && isItem(name))
-    }
-  } catch {
-    // No config yet: defaults.
+  }
+  if (Array.isArray(saved?.order)) {
+    order = saved.order.filter((name): name is Item => typeof name === 'string' && isItem(name))
   }
   order = [...new Set(order)]
   // An item the saved order lacks (one added since) joins right after the
@@ -122,8 +119,7 @@ async function loadConfig($: EngineInterface): Promise<Config> {
 }
 
 async function saveConfig($: EngineInterface, config: Config): Promise<void> {
-  const text = JSON.stringify({ items: config.shown, order: config.order }, null, 2)
-  await $.fs.write(`${$.plugin.root}/config.json`, `${text}\n`)
+  await $.store.set(CONFIG_KEY, { items: config.shown, order: config.order })
   $.ui.invalidate('ui.render')
 }
 
@@ -180,14 +176,14 @@ async function applyPreset($: EngineInterface, name: string): Promise<void> {
   if (config) await saveConfig($, config)
 }
 
-// Flips one item in the shared config.json and redraws.
+// Flips one item in the saved choice and redraws.
 async function toggleItem($: EngineInterface, name: Item): Promise<void> {
   const config = await loadConfig($)
   config.shown[name] = !config.shown[name]
   await saveConfig($, config)
 }
 
-// Moves one item a place up (-1) or down (+1) in the shared order.
+// Moves one item a place up (-1) or down (+1) in the saved order.
 async function moveItem($: EngineInterface, name: Item, delta: number): Promise<void> {
   const config = await loadConfig($)
   const from = config.order.indexOf(name)
@@ -319,7 +315,7 @@ export const register: Register = on => {
   })
 
   // The checklist `/usage-line` opens in the band directly above the prompt:
-  // one checkbox per item, saved at once to the shared config.json, so the
+  // one checkbox per item, saved at once, so the
   // row under the prompt previews each change. The person focuses the band
   // (ctrl+x tab or a click); a mod cannot hand it the keyboard.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
