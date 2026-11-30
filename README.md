@@ -2,9 +2,7 @@
 
 A Claude Code mod that adds one colored row under the prompt. It shows the model, the effort level, how full the context window is, and your 5-hour and weekly plan usage with reset countdowns. You pick what the row shows with `/usage-line`.
 
-```
-claude-opus-5-5 · high · Context ▰▰▰▰▱▱▱▱ 52% used · 104k/200k tokens · 5h ▰▰▰▱▱▱▱▱ 38% used · ↻3h38m · weekly ▰▰▱▱▱▱▱▱ 24% used · ↻1d16h
-```
+![The usage row under the Claude Code prompt](screenshots/default.png)
 
 Each bar turns yellow at 70% and red at 90%.
 
@@ -29,6 +27,8 @@ In the desktop app, click **+** next to the prompt box, then **Plugins**, **Add 
 ## Configure
 
 `/usage-line` with no arguments opens a checklist above the prompt. Press `ctrl+x tab` (or click) to focus it, then:
+
+![The /usage-line checklist](screenshots/checklist.png)
 
 | Key | Action |
 | --- | --- |
@@ -105,6 +105,10 @@ Presets:
 - `minimal`: context, 5h and weekly only
 - `dev`: sandbox and git first, then the default items
 - `full`: everything
+
+The `dev` preset adds the git branch, uncommitted files and unpushed commits:
+
+![The dev preset](screenshots/dev.png)
 
 The 5-hour and weekly items appear only when Claude Code reports plan limits (Pro and Max subscriptions). The git items read `git status` once a minute and after each turn.
 
