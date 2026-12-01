@@ -1,0 +1,15 @@
+name: Item or feature request
+description: Suggest a new item, preset or option
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What you would like to see
+      description: For a new item, say what it shows and an example of how it would look in the row.
+    validations:
+      required: true
+  - type: textarea
+    id: why
+    attributes:
+      label: Why it helps

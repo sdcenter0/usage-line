@@ -1,0 +1,40 @@
+name: Bug report
+description: Something in the row or the checklist is wrong
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead. A screenshot of the row helps.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. /usage-line preset dev
+        2. ...
+  - type: input
+    id: claude-version
+    attributes:
+      label: Claude Code version
+      description: Output of `claude --version`
+    validations:
+      required: true
+  - type: input
+    id: mod-version
+    attributes:
+      label: Usage Line version
+      description: Shown in `/plugin` under usage-line
+  - type: input
+    id: terminal
+    attributes:
+      label: OS and terminal
+      placeholder: macOS 15, iTerm2
+  - type: dropdown
+    id: plan
+    attributes:
+      label: Plan
+      options: [Pro, Max, API key, Gateway, Other]

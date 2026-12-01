@@ -15,6 +15,8 @@ A Claude Code mod that adds one colored row under the prompt. It shows the model
 
 ## Install
 
+Usage Line is a Claude Code mod, so it needs a Claude Code version with mod support. It is tested on 2.1.333.
+
 At the prompt of a Claude Code terminal session:
 
 ```
