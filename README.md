@@ -10,12 +10,13 @@ A Claude Code mod that adds one colored row under the prompt. It shows the model
 
 - **See your limits at a glance.** Context, 5-hour and weekly bars turn yellow at 70% and red at 90%.
 - **Show what you need.** 22 items, from git branch to cache hit rate, and 4 presets.
+- **Make it look your way.** 11 themes, 7 bar styles, and every color, label and separator can be changed.
 - **Configure it in place.** `/usage-line` opens a checklist above the prompt, and every change shows in the row at once.
 - **Keep your layout.** Your choice holds across sessions and survives updates of the mod.
 
 ## Install
 
-Usage Line is a Claude Code mod, so it needs a Claude Code version with mod support. It is tested on 2.1.333.
+Usage Line is a Claude Code mod, so it needs a Claude Code version with mod support. It is tested on 2.1.337.
 
 At the prompt of a Claude Code terminal session:
 
@@ -48,7 +49,8 @@ If you already have a `statusLine` command, its output stays where it is, and th
 | `ctrl+↑` `ctrl+↓` | move it left or right in the row ([needs two key bindings](#moving-items-with-ctrl--ctrl)) |
 | `1`–`4` | apply a preset |
 | `n` / `p` | next / previous page |
-| `r` | reset to the default |
+| `t` `b` `w` `s` `u` `c` `l` `o` | next theme, bar, width, separator, numbers, reset style, labels, colors on/off |
+| `r` | reset items and look to the default |
 | `d` | close the checklist |
 
 Or set items directly:
@@ -58,7 +60,9 @@ Or set items directly:
 /usage-line cache                 flip one item
 /usage-line order 5h weekly       put these items first
 /usage-line preset dev            apply a preset
-/usage-line reset                 back to the default
+/usage-line theme solid           apply a theme (see Themes)
+/usage-line set bar=smooth        change one setting of the look
+/usage-line reset                 items and look back to the default
 ```
 
 Each command prints the full item list, with ✓ on the items shown:
@@ -69,7 +73,7 @@ That command gives a row with session stats in place of the token count:
 
 ![A custom row with duration, turns, last reply and cache](screenshots/custom.png)
 
-Your choice is saved in the mod's own store under your Claude Code configuration folder.
+Your items and look are saved in the mod's own store under your Claude Code configuration folder.
 
 ### Moving items with ctrl+↑ / ctrl+↓
 
@@ -108,6 +112,54 @@ Apply one with `/usage-line preset <name>`, or press `1`–`4` in the checklist.
 **`full`**: every item, wrapping onto a second line when the terminal is narrow.
 
 ![The full preset](screenshots/full.png)
+
+## Themes
+
+![Every theme](screenshots/themes.png)
+
+Apply one with `/usage-line theme <name>`, or press `t` in the checklist to go through them. `/usage-line theme` lists them.
+
+| Theme | Look |
+| --- | --- |
+| `default` | a hue per item, `▰▱` bars, `·` between items |
+| `solid` | solid background bars, grey labels, `49% (1h 9m / 5h)`, `\|` between items |
+| `smooth` | bars filled in eighths of a cell, on a dim track |
+| `bare` | numbers only, no bars |
+| `mono` | no color, for any terminal theme |
+| `ascii` | plain ASCII only, for limited fonts |
+| `light` | darker hues for light terminal backgrounds |
+| `catppuccin`, `dracula`, `gruvbox`, `tokyo-night` | those palettes |
+
+![The solid theme](screenshots/solid.png)
+
+### Settings
+
+A theme is a set of settings. Change any of them on top of the theme you picked:
+
+```
+/usage-line set bar=solid width=12 sep=pipe
+/usage-line theme dracula bar=smooth         a theme and settings in one go
+/usage-line set width=                       back to the theme's value
+/usage-line set                              list every setting and its value
+```
+
+| Setting | Values | What it does |
+| --- | --- | --- |
+| `bar` | `blocks` `solid` `smooth` `full` `dots` `ascii` `none` | bar style: `▰▱`, background cells, eighths, `█░`, `●○`, `[##--]`, or no bar |
+| `width` | 1–40 | bar length in cells |
+| `sep` | `dot` `pipe` `slash` `bullet` `chevron` `space`, or any text up to 8 characters | what goes between items |
+| `labels` | `color` `dim` `bold` `off` | how bar labels (Context, 5h, ...) are drawn |
+| `numbers` | `used` `left` `plain` `off` | `49% used`, `51% left`, `49%`, or no number |
+| `reset` | `item` `inline` `window` | countdowns as their own items (`↻2h13m`), inside the bar item, or as `(1h 9m / 5h)` |
+| `glyphs` | `unicode` `ascii` | `ascii` swaps `↻ ± ↑ ⏱ —` for plain characters |
+| `colors` | `on` `off` | `off` draws without color, and bolds a number over the alert level |
+| `warn`, `alert` | 0–100 | the percentages where a bar turns the warn and alert colors (default 70 and 90) |
+| `color.<key>` | `#rgb`, `#rrggbb` or a color name (`red`, `cyanBright`, ...) | one color of the palette, see below |
+| `label.<item>` | text up to 20 characters, `_` for a space | rename a bar label: `label.5h=Usage`, `label.weekly=This_week` |
+
+Palette keys for `color.<key>`: `sandbox`, `model` (model and effort), `git` (project, branch, changes, unpushed), `session` (session, duration, turns), `context`, `5h`, `weekly`, `spend`, `stats` (last-turn, cache, cost), `label`, `muted` (tokens, countdowns, version and separators; dim when unset), `track` (the empty part of `solid` and `smooth` bars), `warn` and `alert`.
+
+Picking a theme clears your own settings. Each command prints the one line that gives your current look, such as `/usage-line theme solid width=14 color.5h=#ff79c6`, so you can keep it or share it.
 
 ## Items
 
@@ -160,7 +212,10 @@ Run it from a clone without installing, and check it:
 ```sh
 claude --plugin-dir /path/to/usage-line
 claude plugin validate /path/to/usage-line
+claude plugin test /path/to/usage-line
 ```
+
+Once Claude Code has loaded the mod from the clone, it writes the API types to `.claude-plugin/types/`, and `npx tsc -p .` type-checks the mod and its tests.
 
 ## License
 

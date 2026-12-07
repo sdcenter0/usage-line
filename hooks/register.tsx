@@ -2,11 +2,11 @@ import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 
 // A colored info row under the prompt, above the hint line: model, context and
 // the account's 5-hour and weekly windows, plus optional items. `/usage-line`
-// toggles the items; the choice is kept in the mod's own store, so it holds
-// across sessions and survives updates of the mod.
+// toggles the items and sets the look (a theme plus single settings over it);
+// the choice is kept in the mod's own store, so it holds across sessions and
+// survives updates of the mod.
 
 const LINE_REFRESH_MS = 60_000
-const LINE_BAR = 8
 
 // Every item the row can show, in drawing order, with its default.
 const ITEMS = {
@@ -60,34 +60,301 @@ const defaults = (): Shown =>
 
 const pct = (n: number): string => `${Math.round(n)}%`
 
-// A text bar: `width` cells, filled in proportion to `percent` (0 to 100).
-const bar = (percent: number, width: number): string => {
-  const filled = Math.round((Math.min(100, Math.max(0, percent)) / 100) * width)
+// ---------------------------------------------------------------------------
+// The look: how the row is drawn. A theme is a set of settings over the
+// default look; the person's own settings go over the theme. Every setting,
+// a theme's or a saved one, goes through `applySetting`, so a value of the
+// wrong shape is refused the same way wherever it comes from.
 
-  return '▰'.repeat(filled) + '▱'.repeat(width - filled)
+const BARS = ['blocks', 'solid', 'smooth', 'full', 'dots', 'ascii', 'none'] as const
+const LABELS = ['color', 'dim', 'bold', 'off'] as const
+const NUMBERS = ['used', 'left', 'plain', 'off'] as const
+const RESETS = ['item', 'inline', 'window'] as const
+const GLYPHS = ['unicode', 'ascii'] as const
+const WIDTHS = [6, 8, 10, 12, 16, 20] as const
+
+// Named separators; any other text is drawn with a space either side.
+const SEPARATORS: Record<string, string> = {
+  dot: ' · ',
+  pipe: ' | ',
+  slash: ' / ',
+  bullet: ' • ',
+  chevron: ' › ',
+  space: '  ',
 }
+const SEPARATOR_NAMES = Object.keys(SEPARATORS)
+
+// What each color in the palette paints. Items share a hue by kind.
+const COLOR_KEYS = {
+  sandbox: 'sandbox item',
+  model: 'model and effort',
+  git: 'project, branch, changes, unpushed',
+  session: 'session, duration, turns',
+  context: 'context bar and number',
+  '5h': '5-hour bar and number',
+  weekly: 'weekly bar and number',
+  spend: 'spend bar and number',
+  stats: 'last-turn, cache, cost',
+  label: 'bar labels (labels=color uses the item hue)',
+  muted: 'tokens, countdowns, version, separators (default: dim)',
+  track: 'empty part of solid and smooth bars',
+  warn: `a bar at or over warn=`,
+  alert: `a bar at or over alert=`,
+} as const
+type ColorKey = keyof typeof COLOR_KEYS
+const isColorKey = (name: string): name is ColorKey => name in COLOR_KEYS
+
+// The items with a bar, whose label text can be renamed (`label.5h=Usage`).
+const LABEL_ITEMS = { context: 'Context', '5h': '5h', weekly: 'weekly', spend: 'spend' } as const
+type LabelItem = keyof typeof LABEL_ITEMS
+const isLabelItem = (name: string): name is LabelItem => name in LABEL_ITEMS
+
+type Look = {
+  bar: (typeof BARS)[number]
+  width: number
+  sep: string
+  labels: (typeof LABELS)[number]
+  numbers: (typeof NUMBERS)[number]
+  reset: (typeof RESETS)[number]
+  glyphs: (typeof GLYPHS)[number]
+  colors: boolean
+  warn: number
+  alert: number
+  palette: Partial<Record<ColorKey, string>>
+  labelText: Record<LabelItem, string>
+}
+
+const baseLook = (): Look => ({
+  bar: 'blocks',
+  width: 8,
+  sep: 'dot',
+  labels: 'color',
+  numbers: 'used',
+  reset: 'item',
+  glyphs: 'unicode',
+  colors: true,
+  warn: 70,
+  alert: 90,
+  palette: {
+    sandbox: '#81a1c1',
+    model: '#e5d38f',
+    git: '#a3be8c',
+    session: '#88c0d0',
+    context: '#e8a87c',
+    '5h': '#d58fb4',
+    weekly: '#b48ead',
+    spend: '#d08770',
+    stats: '#8fbcbb',
+    track: '#3b4252',
+    warn: 'yellow',
+    alert: 'red',
+  },
+  labelText: { ...LABEL_ITEMS },
+})
+
+// Plain colors a terminal names, and #rgb or #rrggbb.
+const NAMED_COLORS = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white', 'gray', 'grey']
+const isColor = (value: string): boolean =>
+  /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.test(value) ||
+  NAMED_COLORS.includes(value.replace(/Bright$/, ''))
+
+type Settings = Record<string, string>
+
+const palette = (colors: Partial<Record<ColorKey, string>>): Settings =>
+  Object.fromEntries(Object.entries(colors).map(([key, value]) => [`color.${key}`, value as string]))
+
+// Ready-made looks. Each is settings over the default look; picking one
+// clears the person's own settings, which then go over it.
+const THEMES: Record<string, { about: string; settings: Settings }> = {
+  default: { about: 'a hue per item, ▰▱ bars, · between items', settings: {} },
+  solid: {
+    about: 'solid bars, grey labels, 49% (1h 9m / 5h), | between items',
+    settings: {
+      bar: 'solid', width: '12', sep: 'pipe', labels: 'dim', numbers: 'plain', reset: 'window',
+      'label.5h': 'Usage', 'label.weekly': 'Weekly',
+      ...palette({ context: '#6a9fe0', '5h': '#6a9fe0', weekly: '#6a9fe0', spend: '#6a9fe0', track: '#3b4252' }),
+    },
+  },
+  smooth: { about: 'bars filled in eighths of a cell, on a dim track', settings: { bar: 'smooth', width: '10', reset: 'inline' } },
+  bare: { about: 'numbers only, no bars, grey labels', settings: { bar: 'none', sep: 'space', labels: 'dim', numbers: 'plain', reset: 'inline' } },
+  mono: { about: 'no color, for any terminal theme', settings: { colors: 'off' } },
+  ascii: { about: 'plain ASCII only, for limited fonts', settings: { bar: 'ascii', width: '10', sep: 'pipe', glyphs: 'ascii' } },
+  light: {
+    about: 'darker hues for light terminal backgrounds',
+    settings: palette({
+      sandbox: '#3b6ea5', model: '#8a6d00', git: '#2e7d32', session: '#00838f', context: '#c2410c',
+      '5h': '#be185d', weekly: '#7c3aed', spend: '#b45309', stats: '#0f766e', track: '#d8dee9',
+      warn: '#b45309', alert: '#dc2626',
+    }),
+  },
+  catppuccin: {
+    about: 'Catppuccin Mocha colors',
+    settings: palette({
+      sandbox: '#89b4fa', model: '#f9e2af', git: '#a6e3a1', session: '#89dceb', context: '#fab387',
+      '5h': '#f5c2e7', weekly: '#cba6f7', spend: '#eba0ac', stats: '#94e2d5', track: '#45475a',
+      warn: '#f9e2af', alert: '#f38ba8',
+    }),
+  },
+  dracula: {
+    about: 'Dracula colors',
+    settings: palette({
+      sandbox: '#6272a4', model: '#f1fa8c', git: '#50fa7b', session: '#8be9fd', context: '#ffb86c',
+      '5h': '#ff79c6', weekly: '#bd93f9', spend: '#ffb86c', stats: '#8be9fd', track: '#44475a',
+      warn: '#f1fa8c', alert: '#ff5555',
+    }),
+  },
+  gruvbox: {
+    about: 'Gruvbox dark colors',
+    settings: palette({
+      sandbox: '#83a598', model: '#fabd2f', git: '#b8bb26', session: '#8ec07c', context: '#fe8019',
+      '5h': '#d3869b', weekly: '#b16286', spend: '#d65d0e', stats: '#8ec07c', track: '#504945',
+      warn: '#fabd2f', alert: '#fb4934',
+    }),
+  },
+  'tokyo-night': {
+    about: 'Tokyo Night colors',
+    settings: palette({
+      sandbox: '#7aa2f7', model: '#e0af68', git: '#9ece6a', session: '#7dcfff', context: '#ff9e64',
+      '5h': '#bb9af7', weekly: '#9d7cd8', spend: '#ff9e64', stats: '#73daca', track: '#3b4261',
+      warn: '#e0af68', alert: '#f7768e',
+    }),
+  },
+}
+const THEME_NAMES = Object.keys(THEMES)
+
+const oneOf = <T extends string>(list: readonly T[], value: string): T | undefined =>
+  list.find(one => one === value)
+
+const SWITCHES: Record<string, boolean> = { on: true, off: false, true: true, false: false, yes: true, no: false }
+
+// The settings `/usage-line set` takes, for its help text.
+const SETTING_HELP = [
+  `bar=${BARS.join('|')}`,
+  `width=1-40`,
+  `sep=${SEPARATOR_NAMES.join('|')}|<text>`,
+  `labels=${LABELS.join('|')}`,
+  `numbers=${NUMBERS.join('|')}`,
+  `reset=${RESETS.join('|')}`,
+  `glyphs=${GLYPHS.join('|')}`,
+  'colors=on|off',
+  'warn=0-100',
+  'alert=0-100',
+  `color.<${Object.keys(COLOR_KEYS).join('|')}>=#hex|name`,
+  `label.<${Object.keys(LABEL_ITEMS).join('|')}>=<text> (_ for a space)`,
+]
+
+// Sets one setting on `look`; the reason it is refused, or undefined.
+function applySetting(look: Look, key: string, value: string): string | undefined {
+  const percent = Number(value)
+  switch (key) {
+    case 'bar': {
+      const bar = oneOf(BARS, value)
+      if (!bar) return `bar takes ${BARS.join(', ')}`
+      look.bar = bar
+      return undefined
+    }
+    case 'width': {
+      const width = Number(value)
+      if (!Number.isInteger(width) || width < 1 || width > 40) return 'width takes a whole number from 1 to 40'
+      look.width = width
+      return undefined
+    }
+    case 'sep':
+      if (value === '' || value.length > 8) return 'sep takes a name or up to 8 characters'
+      look.sep = value
+      return undefined
+    case 'labels': {
+      const labels = oneOf(LABELS, value)
+      if (!labels) return `labels takes ${LABELS.join(', ')}`
+      look.labels = labels
+      return undefined
+    }
+    case 'numbers': {
+      const numbers = oneOf(NUMBERS, value)
+      if (!numbers) return `numbers takes ${NUMBERS.join(', ')}`
+      look.numbers = numbers
+      return undefined
+    }
+    case 'reset': {
+      const reset = oneOf(RESETS, value)
+      if (!reset) return `reset takes ${RESETS.join(', ')}`
+      look.reset = reset
+      return undefined
+    }
+    case 'glyphs': {
+      const glyphs = oneOf(GLYPHS, value)
+      if (!glyphs) return `glyphs takes ${GLYPHS.join(', ')}`
+      look.glyphs = glyphs
+      return undefined
+    }
+    case 'colors':
+      if (!(value in SWITCHES)) return 'colors takes on or off'
+      look.colors = SWITCHES[value] as boolean
+      return undefined
+    case 'warn':
+    case 'alert':
+      if (!Number.isFinite(percent) || percent < 0 || percent > 100) return `${key} takes a number from 0 to 100`
+      look[key] = percent
+      return undefined
+  }
+  if (key.startsWith('color.')) {
+    const name = key.slice(6)
+    if (!isColorKey(name)) return `colors: ${Object.keys(COLOR_KEYS).join(', ')}`
+    if (!isColor(value)) return `${key} takes #rgb, #rrggbb or a color name (${NAMED_COLORS.join(', ')}, or one with Bright)`
+    look.palette[name] = value
+    return undefined
+  }
+  if (key.startsWith('label.')) {
+    const name = key.slice(6)
+    if (!isLabelItem(name)) return `labels: ${Object.keys(LABEL_ITEMS).join(', ')}`
+    if (value.length > 20) return `${key} takes up to 20 characters`
+    look.labelText[name] = value.replace(/_/g, ' ')
+    return undefined
+  }
+
+  return `unknown setting ${key}`
+}
+
+// The look a theme and the person's settings come to; settings that no longer
+// apply (a key or value an older or newer version wrote) are skipped.
+function resolveLook(theme: string, settings: Settings): Look {
+  const look = baseLook()
+  for (const [key, value] of Object.entries(THEMES[theme]?.settings ?? {})) applySetting(look, key, value)
+  for (const [key, value] of Object.entries(settings)) applySetting(look, key, value)
+
+  return look
+}
+
+const separator = (look: Look): string => SEPARATORS[look.sep] ?? ` ${look.sep} `
+
+// The next value after `current` in `list`, wrapping round.
+const after = <T,>(list: readonly T[], current: T): T =>
+  list[(list.indexOf(current) + 1) % list.length] as T
+
+// Eighths of a cell, for smooth bars.
+const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
 
 const kilo = (tokens: number): string =>
   tokens < 1000
     ? `${tokens}`
     : tokens >= 1_000_000 ? `${+(tokens / 1_000_000).toFixed(1)}M` : `${Math.round(tokens / 1000)}k`
 
-const countdown = (resetsAt: string | undefined, now: number): string => {
-  if (resetsAt === undefined) return ''
+// Time until `resetsAt`: `1d16h`, `3h38m`, `12m`; spaced, `1d 16h`.
+const timeLeft = (resetsAt: string, now: number, spaced = false): string => {
   const left = Math.max(0, Date.parse(resetsAt) - now)
   const minutes = Math.floor(left / 60_000)
   const days = Math.floor(minutes / 1440)
   const hours = Math.floor((minutes % 1440) / 60)
   const mins = minutes % 60
-  const span = days > 0 ? `${days}d${hours}h` : hours > 0 ? `${hours}h${mins}m` : `${mins}m`
+  const gap = spaced ? ' ' : ''
 
-  return ` ↻${span}`
+  return days > 0 ? `${days}d${gap}${hours}h` : hours > 0 ? `${hours}h${gap}${mins}m` : `${mins}m`
 }
 
 const findLimit = (limits: readonly SessionRateLimit[], kind: string) =>
   limits.find(one => one.kind === kind)
 
-type Config = { shown: Shown; order: Item[] }
+type Config = { shown: Shown; order: Item[]; theme: string; look: Settings }
 
 const CONFIG_KEY = 'config'
 
@@ -96,7 +363,7 @@ const CONFIG_KEY = 'config'
 async function loadConfig($: EngineInterface): Promise<Config> {
   const shown = defaults()
   let order: Item[] = []
-  const saved = (await $.store.get(CONFIG_KEY)) as { items?: unknown; order?: unknown } | undefined
+  const saved = (await $.store.get(CONFIG_KEY)) as { items?: unknown; order?: unknown; theme?: unknown; look?: unknown } | undefined
   if (saved?.items && typeof saved.items === 'object') {
     for (const [name, value] of Object.entries(saved.items)) {
       if (isItem(name) && typeof value === 'boolean') shown[name] = value
@@ -104,6 +371,13 @@ async function loadConfig($: EngineInterface): Promise<Config> {
   }
   if (Array.isArray(saved?.order)) {
     order = saved.order.filter((name): name is Item => typeof name === 'string' && isItem(name))
+  }
+  const theme = typeof saved?.theme === 'string' && saved.theme in THEMES ? saved.theme : 'default'
+  const look: Settings = {}
+  if (saved?.look && typeof saved.look === 'object') {
+    for (const [key, value] of Object.entries(saved.look)) {
+      if (typeof value === 'string' && applySetting(baseLook(), key, value) === undefined) look[key] = value
+    }
   }
   order = [...new Set(order)]
   // An item the saved order lacks (one added since) joins right after the
@@ -115,11 +389,11 @@ async function loadConfig($: EngineInterface): Promise<Config> {
     order.splice(at + 1, 0, name)
   })
 
-  return { shown, order }
+  return { shown, order, theme, look }
 }
 
 async function saveConfig($: EngineInterface, config: Config): Promise<void> {
-  await $.store.set(CONFIG_KEY, { items: config.shown, order: config.order })
+  await $.store.set(CONFIG_KEY, { items: config.shown, order: config.order, theme: config.theme, look: config.look })
   $.ui.invalidate('ui.render')
 }
 
@@ -161,20 +435,47 @@ const span = (ms: number): string => {
   return hours > 0 ? `${hours}h${minutes % 60}m` : `${minutes}m`
 }
 
-// The layout a preset names; `full` shows every item in the default order.
-function presetConfig(name: string): Config | undefined {
+// The layout a preset names over `config`, whose look it keeps; `full` shows
+// every item in the default order.
+function presetConfig(name: string, config: Config): Config | undefined {
   const preset = PRESETS[name]
   if (!preset) return undefined
   const items = preset.items.length > 0 ? preset.items : ITEM_NAMES
   const shown = Object.fromEntries(ITEM_NAMES.map(item => [item, items.includes(item)])) as Shown
 
-  return { shown, order: [...new Set([...items, ...ITEM_NAMES])] }
+  return { ...config, shown, order: [...new Set([...items, ...ITEM_NAMES])] }
 }
 
 async function applyPreset($: EngineInterface, name: string): Promise<void> {
-  const config = presetConfig(name)
+  const config = presetConfig(name, await loadConfig($))
   if (config) await saveConfig($, config)
 }
+
+// Back to the default items and the default look.
+const resetConfig = (config: Config): Config =>
+  ({ ...(presetConfig('default', config) as Config), theme: 'default', look: {} })
+
+// One step of a checklist key on the look: the next theme (which clears the
+// person's settings), or the next value of one setting.
+async function cycleLook($: EngineInterface, what: 'theme' | 'bar' | 'sep' | 'width' | 'reset' | 'numbers' | 'labels' | 'colors'): Promise<void> {
+  const config = await loadConfig($)
+  const look = resolveLook(config.theme, config.look)
+  if (what === 'theme') {
+    config.theme = after(THEME_NAMES, config.theme)
+    config.look = {}
+  } else if (what === 'bar') config.look.bar = after(BARS, look.bar)
+  else if (what === 'sep') config.look.sep = after(SEPARATOR_NAMES, SEPARATOR_NAMES.includes(look.sep) ? look.sep : 'space')
+  else if (what === 'width') config.look.width = String(after(WIDTHS, WIDTHS.find(one => one >= look.width) ?? 20))
+  else if (what === 'reset') config.look.reset = after(RESETS, look.reset)
+  else if (what === 'numbers') config.look.numbers = after(NUMBERS, look.numbers)
+  else if (what === 'labels') config.look.labels = after(LABELS, look.labels)
+  else config.look.colors = look.colors ? 'off' : 'on'
+  await saveConfig($, config)
+}
+
+// The one command that gives this look: for sharing it, or keeping a copy.
+const lookCommand = ({ theme, look }: Config): string =>
+  ['/usage-line theme', theme, ...Object.entries(look).map(([key, value]) => `${key}=${value}`)].join(' ')
 
 // Flips one item in the saved choice and redraws.
 async function toggleItem($: EngineInterface, name: Item): Promise<void> {
@@ -194,12 +495,72 @@ async function moveItem($: EngineInterface, name: Item, delta: number): Promise<
   await saveConfig($, config)
 }
 
-const listing = ({ shown, order }: Config): string =>
+const listing = (config: Config): string =>
   [
     `Usage line items (✓ shown), in row order. /usage-line +item -item toggles, /usage-line order item ... puts items first, /usage-line preset ${PRESET_NAMES.join('|')} applies a layout, /usage-line reset restores defaults.`,
     '',
-    ...order.map(name => `${shown[name] ? '✓' : ' '} ${name.padEnd(13)} ${ITEMS[name].about}`),
+    ...config.order.map(name => `${config.shown[name] ? '✓' : ' '} ${name.padEnd(13)} ${ITEMS[name].about}`),
+    '',
+    `Look: ${lookCommand(config)}`,
+    'Change it with /usage-line theme <name> or /usage-line set key=value (/usage-line set lists the settings).',
   ].join('\n')
+
+const themeListing = (config: Config): string =>
+  [
+    'Themes. /usage-line theme <name> [key=value ...] picks one; your own settings are cleared, then any given apply.',
+    '',
+    ...THEME_NAMES.map(name => `${name === config.theme ? '✓' : ' '} ${name.padEnd(12)} ${THEMES[name]?.about ?? ''}`),
+    '',
+    `Look: ${lookCommand(config)}`,
+  ].join('\n')
+
+const settingsListing = (config: Config): string => {
+  const look = resolveLook(config.theme, config.look)
+  const now: Record<string, string> = {
+    bar: look.bar, width: String(look.width), sep: look.sep, labels: look.labels, numbers: look.numbers,
+    reset: look.reset, glyphs: look.glyphs, colors: look.colors ? 'on' : 'off', warn: String(look.warn), alert: String(look.alert),
+  }
+
+  return [
+    `Settings, over the theme ${config.theme}. /usage-line set key=value ... sets them; key= (empty) goes back to the theme's value.`,
+    '',
+    ...SETTING_HELP.map(help => {
+      const key = help.split('=')[0] ?? ''
+      const value = now[key]
+
+      return `${(value === undefined ? '' : `${key}=${value}`).padEnd(16)} ${config.look[key] === undefined ? ' ' : '*'} ${help}`
+    }),
+    '',
+    `Colors: ${(Object.keys(COLOR_KEYS) as ColorKey[]).map(key => `${key}=${look.palette[key] ?? '(default)'}`).join(' ')}`,
+    `Labels: ${(Object.keys(LABEL_ITEMS) as LabelItem[]).map(key => `${key}=${look.labelText[key]}`).join(' ')}`,
+    '* set by you, over the theme.',
+    '',
+    `Look: ${lookCommand(config)}`,
+  ].join('\n')
+}
+
+// Applies `key=value` words to `config.look`; the refused ones, with reasons.
+function applyWords(config: Config, words: readonly string[]): string[] {
+  const refused: string[] = []
+  for (const word of words) {
+    const at = word.indexOf('=')
+    if (at < 1) {
+      refused.push(`${word}: write key=value`)
+      continue
+    }
+    const key = word.slice(0, at)
+    const value = word.slice(at + 1)
+    if (value === '') {
+      delete config.look[key]
+      continue
+    }
+    const reason = applySetting(baseLook(), key, value)
+    if (reason) refused.push(`${word}: ${reason}`)
+    else config.look[key] = value
+  }
+
+  return refused
+}
 
 export const register: Register = on => {
   // Whether the checklist band above the prompt is showing.
@@ -217,8 +578,8 @@ export const register: Register = on => {
   on('session.start', async ($, e, next) => {
     await $.command.register({
       name: 'usage-line',
-      description: 'Check or uncheck what the usage row under the prompt shows',
-      argumentHint: '[+item -item | order item ... | preset name | reset]',
+      description: 'Choose what the usage row under the prompt shows, and how it looks',
+      argumentHint: '[+item -item | order item ... | preset name | theme name | set key=value | reset]',
     })
     git = await readGit($)
     // Once a minute: refresh git and keep the countdowns and duration current.
@@ -275,18 +636,43 @@ export const register: Register = on => {
       return { text: 'Usage line checklist is open above the prompt: ctrl+x tab (or a click) to focus it.', isTextDisplayOnly: true }
     }
 
+    const [first = '', ...rest] = words
+    const say = (text: string) => ({ text, isTextDisplayOnly: true as const })
+
+    // The look: a theme, single settings over it.
+    if (first === 'theme' || first === 'themes') {
+      const name = rest[0]
+      if (name === undefined) return say(themeListing(config))
+      if (!(name in THEMES)) return say(`Unknown theme ${name}.\n\n${themeListing(config)}`)
+      config.theme = name
+      config.look = {}
+      const refused = applyWords(config, rest.slice(1))
+      await saveConfig($, config)
+      const warning = refused.length > 0 ? `Not set: ${refused.join('; ')}.\n\n` : ''
+
+      return say(`${warning}Theme ${name}. Look: ${lookCommand(config)}`)
+    }
+    if (first === 'set') {
+      if (rest.length === 0) return say(settingsListing(config))
+      const refused = applyWords(config, rest)
+      await saveConfig($, config)
+      const warning = refused.length > 0 ? `Not set: ${refused.join('; ')}.\n\n` : ''
+
+      return say(warning + settingsListing(config))
+    }
+
     const unknown: string[] = []
     const shown = config.shown
-    if (words.length === 1 && words[0] === 'reset') {
-      config = presetConfig('default') ?? { shown: defaults(), order: [...ITEM_NAMES] }
-    } else if (words[0] === 'preset') {
-      const preset = presetConfig(words[1] ?? '')
+    if (words.length === 1 && first === 'reset') {
+      config = resetConfig(config)
+    } else if (first === 'preset') {
+      const preset = presetConfig(rest[0] ?? '', config)
       if (preset) config = preset
-      else unknown.push(`${words[1] ?? '(none)'} (presets: ${PRESET_NAMES.join(', ')})`)
-    } else if (words[0] === 'order') {
+      else unknown.push(`${rest[0] ?? '(none)'} (presets: ${PRESET_NAMES.join(', ')})`)
+    } else if (first === 'order') {
       // Named items first, in the order given; the rest keep theirs after.
-      const first = words.slice(1).filter(word => isItem(word) || (unknown.push(word), false)) as Item[]
-      config.order = [...new Set([...first, ...config.order])]
+      const named = rest.filter(word => isItem(word) || (unknown.push(word), false)) as Item[]
+      config.order = [...new Set([...named, ...config.order])]
     } else {
       for (const word of words) {
         const sign = word[0]
@@ -303,7 +689,7 @@ export const register: Register = on => {
     await saveConfig($, config)
     const warning = unknown.length > 0 ? `Unknown: ${unknown.join(' ')}. Items: ${ITEM_NAMES.join(', ')}.\n\n` : ''
 
-    return { text: warning + listing(config), isTextDisplayOnly: true }
+    return say(warning + listing(config))
   })
 
   // Track the selected checklist item, for the move shortcuts.
@@ -315,19 +701,21 @@ export const register: Register = on => {
   })
 
   // The checklist `/usage-line` opens in the band directly above the prompt:
-  // one checkbox per item, saved at once, so the
+  // one checkbox per item and a key per look setting, saved at once, so the
   // row under the prompt previews each change. The person focuses the band
   // (ctrl+x tab or a click); a mod cannot hand it the keyboard.
   on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
     if (!isEditing || e.props.hasSurvey) return next(e)
     const { Box, Text, Button } = $.ui.resolve(e)
-    const { shown, order } = await loadConfig($)
+    const config = await loadConfig($)
+    const { shown, order } = config
+    const look = resolveLook(config.theme, config.look)
     const width = Math.max(...ITEM_NAMES.map(name => name.length)) + 2
     const aboutWidth = Math.max(...ITEM_NAMES.map(name => ITEMS[name].about.length))
     // A band taller than its room scrolls, and then the arrows scroll it
     // instead of moving the selection. So the list is cut into pages that
-    // fit: two rows go to the title and the key hint.
-    const pageSize = Math.max(3, e.props.maxRows - 3)
+    // fit: four rows go to the title, presets, look and the key hint.
+    const pageSize = Math.max(3, e.props.maxRows - 5)
     const pages = Math.ceil(order.length / pageSize)
     page = Math.min(page, pages - 1)
     const onPage = order.slice(page * pageSize, (page + 1) * pageSize)
@@ -351,6 +739,16 @@ export const register: Register = on => {
       isEditing = false
       $.ui.invalidate('ui.render')
     }
+    const lookKeys = [
+      { what: 'theme', hotkey: 't', label: `theme ${config.theme}` },
+      { what: 'bar', hotkey: 'b', label: `bar ${look.bar}` },
+      { what: 'width', hotkey: 'w', label: `width ${look.width}` },
+      { what: 'sep', hotkey: 's', label: `sep ${look.sep}` },
+      { what: 'numbers', hotkey: 'u', label: `numbers ${look.numbers}` },
+      { what: 'reset', hotkey: 'c', label: `reset ${look.reset}` },
+      { what: 'labels', hotkey: 'l', label: `labels ${look.labels}` },
+      { what: 'colors', hotkey: 'o', label: `colors ${look.colors ? 'on' : 'off'}` },
+    ] as const
 
     return (
       <Box flexDirection="column" paddingX={1}>
@@ -361,13 +759,19 @@ export const register: Register = on => {
           {pages > 1 && <Button key="prev" plain hotkey="p" label="previous page" onPress={() => turnPage(-1)} />}
           <Button key="move-up" plain dimColor action="app:diffFileListUp" label="ctrl+↑ move up" onPress={() => move(-1)} />
           <Button key="move-down" plain dimColor action="app:diffFileListDown" label="ctrl+↓ move down" onPress={() => move(1)} />
-          <Button key="reset" plain hotkey="r" label="reset" onPress={() => applyPreset($, 'default')} />
+          <Button key="reset" plain hotkey="r" label="reset" onPress={async () => saveConfig($, resetConfig(await loadConfig($)))} />
           <Button key="done" plain hotkey="d" label="done" onPress={done} />
         </Box>
         <Box flexDirection="row" gap={2}>
           <Text dimColor>Presets</Text>
           {PRESET_NAMES.map((name, i) => (
             <Button key={`preset-${name}`} plain hotkey={String(i + 1)} label={name} onPress={() => applyPreset($, name)} />
+          ))}
+        </Box>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+          <Text dimColor>Look</Text>
+          {lookKeys.map(one => (
+            <Button key={`look-${one.what}`} plain hotkey={one.hotkey} label={one.label} onPress={() => cycleLook($, one.what)} />
           ))}
         </Box>
         <Text dimColor>
@@ -386,136 +790,179 @@ export const register: Register = on => {
     )
   })
 
-  // The status line row sits under the prompt and above the hint line. Each
-  // segment has its own hue; a bar turns yellow from 70% and red from 90%.
-  // A statusLine command's own output, if it prints any, stays above it.
+  // The status line row sits under the prompt and above the hint line, drawn
+  // in the saved look. A bar turns the warn color from warn= and the alert
+  // color from alert=. A statusLine command's own output, if it prints any,
+  // stays above it.
   on('ui.render', { component: 'StatusLine' }, async ($, e, next) => {
     const { Box, Text } = $.ui.resolve(e)
-    const { shown, order } = await loadConfig($)
+    const config = await loadConfig($)
+    const { shown, order } = config
+    const look = resolveLook(config.theme, config.look)
     const usage = await $.session.usage()
     const now = await $.clock.now()
-    const tone = (percent: number, hue: string): string =>
-      percent >= 90 ? 'red' : percent >= 70 ? 'yellow' : hue
+    const ascii = look.glyphs === 'ascii'
     const segments = new Map<Item, JSX.Element>()
     const add = (item: Item, element: JSX.Element) => segments.set(item, element)
 
+    // A palette color, or none when colors are off.
+    const hue = (key: ColorKey): string | undefined => (look.colors ? look.palette[key] : undefined)
+    const tone = (percent: number, key: ColorKey): string | undefined =>
+      percent >= look.alert ? hue('alert') : percent >= look.warn ? hue('warn') : hue(key)
+    // Quiet text: the muted color if one is set, else dim.
+    const quiet = hue('muted')
+    const mutedProps = quiet ? { color: quiet } : { dimColor: true }
+    const colored = (key: ColorKey, text: string) => <Text color={hue(key)}>{text}</Text>
+
+    const meter = (percent: number, color: string | undefined): JSX.Element | undefined => {
+      const width = look.width
+      const p = Math.min(100, Math.max(0, percent))
+      // Any use at all fills a cell, so 3% never reads as empty.
+      const filled = p > 0 ? Math.max(1, Math.round((p / 100) * width)) : 0
+      const empty = width - filled
+      const track = hue('track')
+      switch (look.bar) {
+        case 'none':
+          return undefined
+        case 'blocks':
+          return <Text color={color}>{'▰'.repeat(filled) + '▱'.repeat(empty)}</Text>
+        case 'dots':
+          return <Text color={color}>{'●'.repeat(filled) + '○'.repeat(empty)}</Text>
+        case 'full':
+          return <Text color={color}>{'█'.repeat(filled) + '░'.repeat(empty)}</Text>
+        case 'ascii':
+          return <Text color={color}>[{'#'.repeat(filled) + '-'.repeat(empty)}]</Text>
+        case 'solid':
+          // Cells painted on the background; no colors falls back to blocks.
+          if (!color || !track) return <Text>{'█'.repeat(filled) + '░'.repeat(empty)}</Text>
+          return (
+            <Text>
+              <Text backgroundColor={color}>{' '.repeat(filled)}</Text>
+              <Text backgroundColor={track}>{' '.repeat(empty)}</Text>
+            </Text>
+          )
+        case 'smooth': {
+          const eighths = p > 0 ? Math.max(1, Math.round((p / 100) * width * 8)) : 0
+          const whole = Math.floor(eighths / 8)
+          const part = EIGHTHS[eighths % 8] ?? ''
+          const rest = width - whole - (part ? 1 : 0)
+          if (!color || !track) return <Text>{'█'.repeat(whole) + part + '░'.repeat(rest)}</Text>
+          return (
+            <Text backgroundColor={track}>
+              <Text color={color}>{'█'.repeat(whole) + part}</Text>
+              {' '.repeat(rest)}
+            </Text>
+          )
+        }
+      }
+    }
+
+    // A bar item: label, bar, number and, by `reset=`, the time to reset.
+    const gauge = (item: LabelItem, key: ColorKey, percent: number, resetsAt: string | undefined, windowName: string | undefined) => {
+      const color = tone(percent, key)
+      const pieces: JSX.Element[] = []
+      const label = look.labelText[item]
+      if (look.labels !== 'off' && label) {
+        pieces.push(
+          look.labels === 'dim'
+            ? <Text {...mutedProps}>{label}</Text>
+            : <Text color={hue('label') ?? hue(key)} bold={look.labels === 'bold'}>{label}</Text>,
+        )
+      }
+      const shownBar = meter(percent, color)
+      if (shownBar) pieces.push(shownBar)
+      const number = look.numbers === 'used' ? `${pct(percent)} used`
+        : look.numbers === 'left' ? `${pct(100 - percent)} left`
+        : look.numbers === 'plain' ? pct(percent) : ''
+      if (number) pieces.push(<Text color={color} bold={!look.colors && percent >= look.alert}>{number}</Text>)
+      // Spend has no separate reset item, so its countdown always rides along.
+      const inline = look.reset !== 'item' || windowName === undefined
+      if (resetsAt && inline) {
+        const left = timeLeft(resetsAt, now, look.reset === 'window')
+        pieces.push(
+          <Text {...mutedProps}>
+            {look.reset === 'window' && windowName ? `(${left} / ${windowName})` : ascii ? `reset ${left}` : `↻${left}`}
+          </Text>,
+        )
+      }
+
+      return <Text>{pieces.map((piece, i) => <Text>{i > 0 && ' '}{piece}</Text>)}</Text>
+    }
+
     if (shown.sandbox) {
       const sandbox = (await $.env.get('SANDBOX_VM_ID')) ?? (await $.env.get('HOSTNAME'))
-      if (sandbox) add('sandbox', <Text color="#81a1c1">{sandbox}</Text>)
+      if (sandbox) add('sandbox', colored('sandbox', sandbox))
     }
-    if (shown.model) add('model', <Text color="#e5d38f">{await $.session.model()}</Text>)
+    if (shown.model) add('model', colored('model', await $.session.model()))
     if (shown.effort) {
       const effort = lastEffort ?? (await settingsEffort($))
-      if (effort) add('effort', <Text color="#e5d38f">{effort}</Text>)
+      if (effort) add('effort', colored('model', effort))
     }
     if (shown.project) {
       const root = await $.session.root()
-      add('project', <Text color="#a3be8c">{root.split('/').filter(Boolean).pop() ?? root}</Text>)
+      add('project', colored('git', root.split('/').filter(Boolean).pop() ?? root))
     }
     if (git) {
-      if (shown.branch) add('branch', <Text color="#a3be8c">{git.branch}</Text>)
-      if (shown.changes) add('changes', <Text color="#a3be8c">±{git.changes}</Text>)
-      if (shown.unpushed) add('unpushed', <Text color="#a3be8c">↑{git.ahead}</Text>)
+      if (shown.branch) add('branch', colored('git', git.branch))
+      if (shown.changes) add('changes', colored('git', `${ascii ? '~' : '±'}${git.changes}`))
+      if (shown.unpushed) add('unpushed', colored('git', `${ascii ? '^' : '↑'}${git.ahead}`))
     }
-    if (shown.session) {
-      add('session', <Text color="#88c0d0">{(await $.session.id()).slice(0, 8)}</Text>)
-    }
-    if (shown.duration) {
-      add('duration', <Text color="#88c0d0">⏱ {span(now - usage.startedAt)}</Text>)
-    }
+    if (shown.session) add('session', colored('session', (await $.session.id()).slice(0, 8)))
+    if (shown.duration) add('duration', colored('session', `${ascii ? '' : '⏱ '}${span(now - usage.startedAt)}`))
     if (shown.turns) {
       const turns = await $.session.turns()
-      add('turns', <Text color="#88c0d0">{turns} {turns === 1 ? 'turn' : 'turns'}</Text>)
+      add('turns', colored('session', `${turns} ${turns === 1 ? 'turn' : 'turns'}`))
     }
 
     const { percent, tokens, window } = usage.context
     if (percent !== undefined) {
-      const hue = '#e8a87c'
-      if (shown.context) {
-        add('context',
-          <Text>
-            <Text color={hue}>Context </Text>
-            <Text color={tone(percent, hue)}>{bar(percent, LINE_BAR)} {pct(percent)} used</Text>
-          </Text>,
-        )
-      }
-      if (shown.left) add('left', <Text color={tone(percent, hue)}>{pct(100 - percent)} context left</Text>)
-      if (shown.tokens && tokens !== undefined) {
-        add('tokens', <Text dimColor>{kilo(tokens)}/{kilo(window)} tokens</Text>)
-      }
+      if (shown.context) add('context', gauge('context', 'context', percent, undefined, 'context'))
+      if (shown.left) add('left', <Text color={tone(percent, 'context')}>{pct(100 - percent)} context left</Text>)
+      if (shown.tokens && tokens !== undefined) add('tokens', <Text {...mutedProps}>{kilo(tokens)}/{kilo(window)} tokens</Text>)
     }
 
     const windows = [
-      { item: '5h', kind: 'five_hour', label: '5h', hue: '#d58fb4' },
-      { item: 'weekly', kind: 'seven_day', label: 'weekly', hue: '#b48ead' },
+      { item: '5h', kind: 'five_hour', span: '5h', reset: '5h-reset' },
+      { item: 'weekly', kind: 'seven_day', span: '7d', reset: 'weekly-reset' },
     ] as const
     for (const one of windows) {
       const limit = findLimit(usage.rateLimits, one.kind)
-      if (!shown[one.item] || !limit) continue
-      add(one.item,
-        <Text>
-          <Text color={one.hue}>{one.label} </Text>
-          <Text color={tone(limit.percentUsed, one.hue)}>
-            {bar(limit.percentUsed, LINE_BAR)} {pct(limit.percentUsed)} used
-          </Text>
-        </Text>,
-      )
-    }
-    // Each reset countdown is an item of its own, placed wherever it is put.
-    const resets = [
-      { item: '5h-reset', kind: 'five_hour' },
-      { item: 'weekly-reset', kind: 'seven_day' },
-    ] as const
-    for (const one of resets) {
-      const limit = findLimit(usage.rateLimits, one.kind)
-      if (!shown[one.item] || !limit?.resetsAt) continue
-      add(one.item, <Text dimColor>{countdown(limit.resetsAt, now).trim()}</Text>)
+      if (!limit) continue
+      if (shown[one.item]) add(one.item, gauge(one.item, one.item, limit.percentUsed, limit.resetsAt, one.span))
+      // The reset countdown is an item of its own, placed wherever it is put,
+      // unless the look draws it inside the bar item.
+      if (shown[one.reset] && limit.resetsAt && look.reset === 'item') {
+        add(one.reset, <Text {...mutedProps}>{ascii ? 'reset ' : '↻'}{timeLeft(limit.resetsAt, now)}</Text>)
+      }
     }
 
     const spend = findLimit(usage.rateLimits, 'spend_limit')
-    if (shown.spend && spend) {
-      const hue = '#d08770'
-      add('spend',
-        <Text>
-          <Text color={hue}>spend </Text>
-          <Text color={tone(spend.percentUsed, hue)}>
-            {bar(spend.percentUsed, LINE_BAR)} {pct(spend.percentUsed)} used
-          </Text>
-          <Text dimColor>{countdown(spend.resetsAt, now)}</Text>
-        </Text>,
-      )
-    }
+    if (shown.spend && spend) add('spend', gauge('spend', 'spend', spend.percentUsed, spend.resetsAt, undefined))
+
     // Until the first reply after a start or reload these have no figure yet:
     // show a dash, so a checked item is visibly on.
+    const dash = ascii ? '-' : '—'
     const stepIn = lastStep ? lastStep.input + lastStep.cacheRead + lastStep.cacheWrite : 0
     if (shown['last-turn']) {
-      add('last-turn',
-        <Text color="#8fbcbb">
-          last {lastStep ? `${kilo(stepIn)} in / ${kilo(lastStep.output)} out` : '—'}
-        </Text>,
-      )
+      add('last-turn', colored('stats', `last ${lastStep ? `${kilo(stepIn)} in / ${kilo(lastStep.output)} out` : dash}`))
     }
     if (shown.cache) {
-      const hit = lastStep && stepIn > 0 ? pct((lastStep.cacheRead / stepIn) * 100) : '—'
-      add('cache', <Text color="#8fbcbb">cache {hit}</Text>)
+      add('cache', colored('stats', `cache ${lastStep && stepIn > 0 ? pct((lastStep.cacheRead / stepIn) * 100) : dash}`))
     }
-    if (shown.cost && usage.cost) {
-      add('cost', <Text color="#8fbcbb">${usage.cost.usd.toFixed(2)}</Text>)
-    }
-    if (shown.version) {
-      add('version', <Text dimColor>v{(await $.session.version()).version}</Text>)
-    }
+    if (shown.cost && usage.cost) add('cost', colored('stats', `$${usage.cost.usd.toFixed(2)}`))
+    if (shown.version) add('version', <Text {...mutedProps}>v{(await $.session.version()).version}</Text>)
 
     const parts = order
       .map(name => segments.get(name))
       .filter((part): part is JSX.Element => part !== undefined)
     if (parts.length === 0) return e.props.text ? next(e) : <Box />
 
+    const between = separator(look)
     const row = (
       <Text>
         {parts.map((part, i) => (
           <Text>
-            {i > 0 && <Text dimColor> · </Text>}
+            {i > 0 && <Text {...mutedProps}>{between}</Text>}
             {part}
           </Text>
         ))}
