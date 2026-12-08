@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.3.0 (2026-12-08)
+
+- The context bar shows the auto-compact point: the bar spans the whole window, `┃` marks where compaction runs, and the percentage counts up to that point.
+- The `tokens` item adds the point (`44k/1M tokens (compact 367k)`), and `left` shows what remains before compaction.
+- New setting `context=split|compact|window`, and palette color `color.compact` for the marker.
+
 ## 0.2.0 (2026-12-07)
 
 - Themes: `default`, `solid`, `smooth`, `bare`, `mono`, `ascii`, `light`, `catppuccin`, `dracula`, `gruvbox` and `tokyo-night`, applied with `/usage-line theme <name>`.

@@ -1,4 +1,4 @@
-import type { On } from 'claude-code'
+import type { On, SessionContextBreakdown } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 const HOUR = 3_600_000
@@ -134,4 +134,55 @@ test('a preset keeps the look', async ($, on) => {
   await $.command.run(run('theme mono'))
   await $.command.run(run('preset minimal'))
   expect(saved.get('config') as object).toMatchObject({ theme: 'mono' })
+})
+
+// A 1M window that auto-compacts at 400k, with 120k in use.
+function compacting(on: On): void {
+  mock.store(on, {})
+  mock.clock(on, { now: NOW })
+  mock.env(on, {})
+  on('command.register', () => ({ value: { command: 'usage-line' } }))
+  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }))
+  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('settings.read', () => ({ value: {} }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: '/' }))
+  on('session.usage', (_, e) => ({
+    value: {
+      startedAt: NOW,
+      context: {
+        tokens: 120_000,
+        window: 1_000_000,
+        percent: 12,
+        // Only the two fields the mod reads.
+        ...(e.breakdown
+          ? { breakdown: { isAutoCompactEnabled: true, autoCompactThreshold: 400_000 } as unknown as SessionContextBreakdown }
+          : {}),
+      },
+      rateLimits: [],
+    },
+  }))
+}
+
+test('split: the bar spans the whole window, a marker sits at the auto-compact point', async ($, on) => {
+  compacting(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  // 12% of 10 cells fills 1, the marker goes after cell 4 (400k of 1M), and
+  // the number counts up to the auto-compact point: 120k of 400k is 30%.
+  await $.command.run(run('set width=10'))
+  expect(await row($)).toBe('claude-opus-5-5 · Context ▰▱▱▱┃▱▱▱▱▱▱ 30% used · 120k/1M tokens (compact 400k)')
+})
+
+test('compact: the bar runs only up to the auto-compact point', async ($, on) => {
+  compacting(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run(run('set width=10 context=compact'))
+  expect((await row($)).includes('Context ▰▰▰▱▱▱▱▱▱▱ 30% used')).toBe(true)
+})
+
+test('window: the bar and number count against the whole window, as before', async ($, on) => {
+  compacting(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.command.run(run('set width=10 context=window'))
+  expect((await row($)).includes('Context ▰▱▱▱▱▱▱▱▱▱ 12% used')).toBe(true)
 })

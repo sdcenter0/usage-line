@@ -150,6 +150,7 @@ A theme is a set of settings. Change any of them on top of the theme you picked:
 | `sep` | `dot` `pipe` `slash` `bullet` `chevron` `space`, or any text up to 8 characters | what goes between items |
 | `labels` | `color` `dim` `bold` `off` | how bar labels (Context, 5h, ...) are drawn |
 | `numbers` | `used` `left` `plain` `off` | `49% used`, `51% left`, `49%`, or no number |
+| `context` | `split` `compact` `window` | how the context bar counts when auto-compaction runs before the window is full, see [Auto-compact](#auto-compact) |
 | `reset` | `item` `inline` `window` | countdowns as their own items (`↻2h13m`), inside the bar item, or as `(1h 9m / 5h)` |
 | `glyphs` | `unicode` `ascii` | `ascii` swaps `↻ ± ↑ ⏱ —` for plain characters |
 | `colors` | `on` `off` | `off` draws without color, and bolds a number over the alert level |
@@ -157,7 +158,22 @@ A theme is a set of settings. Change any of them on top of the theme you picked:
 | `color.<key>` | `#rgb`, `#rrggbb` or a color name (`red`, `cyanBright`, ...) | one color of the palette, see below |
 | `label.<item>` | text up to 20 characters, `_` for a space | rename a bar label: `label.5h=Usage`, `label.weekly=This_week` |
 
-Palette keys for `color.<key>`: `sandbox`, `model` (model and effort), `git` (project, branch, changes, unpushed), `session` (session, duration, turns), `context`, `5h`, `weekly`, `spend`, `stats` (last-turn, cache, cost), `label`, `muted` (tokens, countdowns, version and separators; dim when unset), `track` (the empty part of `solid` and `smooth` bars), `warn` and `alert`.
+Palette keys for `color.<key>`: `sandbox`, `model` (model and effort), `git` (project, branch, changes, unpushed), `session` (session, duration, turns), `context`, `5h`, `weekly`, `spend`, `stats` (last-turn, cache, cost), `label`, `muted` (tokens, countdowns, version and separators; dim when unset), `track` (the empty part of `solid` and `smooth` bars), `compact` (the auto-compact marker), `warn` and `alert`.
+
+### Auto-compact
+
+When Claude Code compacts the conversation before the context window is full (an auto-compact window, or the buffer it keeps), the context bar shows all three at once: what is used, where compaction runs, and the whole window.
+
+![The context bar with the auto-compact marker](screenshots/compact.png)
+
+- The bar spans the whole window, and `┃` marks the point where auto-compaction runs.
+- The percentage counts up to that point, so the warn and alert colors come on before compaction, not before the window fills.
+- The `tokens` item adds the point: `44k/1M tokens (compact 367k)`.
+- `left` shows what remains before compaction: `88% to auto-compact`.
+
+The point is the token count where compaction actually runs: the auto-compact window minus the buffer Claude Code keeps (a 400k window compacts at 367k). `/context` shows the window and the buffer.
+
+`/usage-line set context=compact` draws the bar only up to that point, and `context=window` counts against the whole window as before. With auto-compaction off, every mode counts against the whole window.
 
 Picking a theme clears your own settings. Each command prints the one line that gives your current look, such as `/usage-line theme solid width=14 color.5h=#ff79c6`, so you can keep it or share it.
 
@@ -176,8 +192,8 @@ Picking a theme clears your own settings. Each command prints the one line that 
 | `duration` | how long the session has run | off |
 | `turns` | turns so far | off |
 | `context` | context used, with a bar | on |
-| `left` | context left | off |
-| `tokens` | context tokens, e.g. `192k/1M tokens` | on |
+| `left` | context left, or left before auto-compaction | off |
+| `tokens` | context tokens, e.g. `192k/1M tokens`, with the auto-compact point when there is one | on |
 | `5h` | 5-hour window, with a bar | on |
 | `5h-reset` | time until the 5-hour window resets | on |
 | `weekly` | weekly window, with a bar | on |

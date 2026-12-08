@@ -22,7 +22,7 @@ const ITEMS = {
   turns: { isOn: false, about: 'turns so far' },
   context: { isOn: true, about: 'context used, with a bar' },
   left: { isOn: false, about: 'context left' },
-  tokens: { isOn: true, about: 'context tokens, e.g. 192k/1M tokens' },
+  tokens: { isOn: true, about: 'context tokens, e.g. 192k/1M tokens (compact 400k)' },
   '5h': { isOn: true, about: '5-hour window, with a bar' },
   '5h-reset': { isOn: true, about: 'time until the 5-hour window resets, e.g. ↻3h38m' },
   weekly: { isOn: true, about: 'weekly window, with a bar' },
@@ -70,6 +70,7 @@ const BARS = ['blocks', 'solid', 'smooth', 'full', 'dots', 'ascii', 'none'] as c
 const LABELS = ['color', 'dim', 'bold', 'off'] as const
 const NUMBERS = ['used', 'left', 'plain', 'off'] as const
 const RESETS = ['item', 'inline', 'window'] as const
+const CONTEXTS = ['split', 'compact', 'window'] as const
 const GLYPHS = ['unicode', 'ascii'] as const
 const WIDTHS = [6, 8, 10, 12, 16, 20] as const
 
@@ -98,6 +99,7 @@ const COLOR_KEYS = {
   label: 'bar labels (labels=color uses the item hue)',
   muted: 'tokens, countdowns, version, separators (default: dim)',
   track: 'empty part of solid and smooth bars',
+  compact: 'auto-compact marker on the context bar',
   warn: `a bar at or over warn=`,
   alert: `a bar at or over alert=`,
 } as const
@@ -116,6 +118,7 @@ type Look = {
   labels: (typeof LABELS)[number]
   numbers: (typeof NUMBERS)[number]
   reset: (typeof RESETS)[number]
+  context: (typeof CONTEXTS)[number]
   glyphs: (typeof GLYPHS)[number]
   colors: boolean
   warn: number
@@ -131,6 +134,7 @@ const baseLook = (): Look => ({
   labels: 'color',
   numbers: 'used',
   reset: 'item',
+  context: 'split',
   glyphs: 'unicode',
   colors: true,
   warn: 70,
@@ -146,6 +150,7 @@ const baseLook = (): Look => ({
     spend: '#d08770',
     stats: '#8fbcbb',
     track: '#3b4252',
+    compact: '#eceff4',
     warn: 'yellow',
     alert: 'red',
   },
@@ -183,7 +188,7 @@ const THEMES: Record<string, { about: string; settings: Settings }> = {
     about: 'darker hues for light terminal backgrounds',
     settings: palette({
       sandbox: '#3b6ea5', model: '#8a6d00', git: '#2e7d32', session: '#00838f', context: '#c2410c',
-      '5h': '#be185d', weekly: '#7c3aed', spend: '#b45309', stats: '#0f766e', track: '#d8dee9',
+      '5h': '#be185d', weekly: '#7c3aed', spend: '#b45309', stats: '#0f766e', track: '#d8dee9', compact: '#1f2937',
       warn: '#b45309', alert: '#dc2626',
     }),
   },
@@ -235,6 +240,7 @@ const SETTING_HELP = [
   `labels=${LABELS.join('|')}`,
   `numbers=${NUMBERS.join('|')}`,
   `reset=${RESETS.join('|')}`,
+  `context=${CONTEXTS.join('|')}`,
   `glyphs=${GLYPHS.join('|')}`,
   'colors=on|off',
   'warn=0-100',
@@ -273,6 +279,12 @@ function applySetting(look: Look, key: string, value: string): string | undefine
       const numbers = oneOf(NUMBERS, value)
       if (!numbers) return `numbers takes ${NUMBERS.join(', ')}`
       look.numbers = numbers
+      return undefined
+    }
+    case 'context': {
+      const context = oneOf(CONTEXTS, value)
+      if (!context) return `context takes ${CONTEXTS.join(', ')}`
+      look.context = context
       return undefined
     }
     case 'reset': {
@@ -410,6 +422,18 @@ async function settingsEffort($: EngineInterface): Promise<string | undefined> {
   return typeof level === 'string' ? level : undefined
 }
 
+// Where auto-compaction runs, in tokens, and the model's whole window;
+// undefined when auto-compaction is off.
+type Compaction = { at: number; window: number }
+
+async function readCompaction($: EngineInterface): Promise<Compaction | undefined> {
+  const usage = await $.session.usage({ breakdown: 'summary' }).catch(() => undefined)
+  const breakdown = usage?.context.breakdown
+  if (!usage || !breakdown?.isAutoCompactEnabled || breakdown.autoCompactThreshold === undefined) return undefined
+
+  return { at: breakdown.autoCompactThreshold, window: usage.context.window }
+}
+
 type Git = { branch: string; changes: number; ahead: number }
 
 // Branch, uncommitted files and unpushed commits in one `git status` call;
@@ -518,7 +542,7 @@ const settingsListing = (config: Config): string => {
   const look = resolveLook(config.theme, config.look)
   const now: Record<string, string> = {
     bar: look.bar, width: String(look.width), sep: look.sep, labels: look.labels, numbers: look.numbers,
-    reset: look.reset, glyphs: look.glyphs, colors: look.colors ? 'on' : 'off', warn: String(look.warn), alert: String(look.alert),
+    reset: look.reset, context: look.context, glyphs: look.glyphs, colors: look.colors ? 'on' : 'off', warn: String(look.warn), alert: String(look.alert),
   }
 
   return [
@@ -574,6 +598,8 @@ export const register: Register = on => {
   let lastStep: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined
   // Git, read once a minute and after each turn rather than on every redraw.
   let git: Git | undefined
+  // The auto-compact point, read with git rather than on every redraw.
+  let compaction: Compaction | undefined
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -581,11 +607,12 @@ export const register: Register = on => {
       description: 'Choose what the usage row under the prompt shows, and how it looks',
       argumentHint: '[+item -item | order item ... | preset name | theme name | set key=value | reset]',
     })
-    git = await readGit($)
-    // Once a minute: refresh git and keep the countdowns and duration current.
+    ;[git, compaction] = await Promise.all([readGit($), readCompaction($)])
+    // Once a minute: refresh git and the auto-compact point, and keep the
+    // countdowns and duration current.
     $.clock.every(LINE_REFRESH_MS, () => {
-      void readGit($).then(found => {
-        git = found
+      void Promise.all([readGit($), readCompaction($)]).then(found => {
+        ;[git, compaction] = found
         $.ui.invalidate('ui.render')
       })
     })
@@ -618,7 +645,7 @@ export const register: Register = on => {
 
   // After each turn, and when a window moves a point: redraw.
   on('session.measure', async ($, e, next) => {
-    git = await readGit($)
+    ;[git, compaction] = await Promise.all([readGit($), readCompaction($)])
     $.ui.invalidate('ui.render')
 
     return next(e)
@@ -814,51 +841,57 @@ export const register: Register = on => {
     const mutedProps = quiet ? { color: quiet } : { dimColor: true }
     const colored = (key: ColorKey, text: string) => <Text color={hue(key)}>{text}</Text>
 
-    const meter = (percent: number, color: string | undefined): JSX.Element | undefined => {
+    // A bar: `percent` (0 to 100) of `look.width` cells, in the look's style.
+    // `marker`, a second percentage, adds a cell there: the auto-compact
+    // point on the context bar.
+    type Cell = { ch: string; fg?: string; bg?: string }
+    const meter = (percent: number, color: string | undefined, marker?: number): JSX.Element | undefined => {
+      if (look.bar === 'none') return undefined
       const width = look.width
       const p = Math.min(100, Math.max(0, percent))
       // Any use at all fills a cell, so 3% never reads as empty.
       const filled = p > 0 ? Math.max(1, Math.round((p / 100) * width)) : 0
-      const empty = width - filled
       const track = hue('track')
-      switch (look.bar) {
-        case 'none':
-          return undefined
-        case 'blocks':
-          return <Text color={color}>{'▰'.repeat(filled) + '▱'.repeat(empty)}</Text>
-        case 'dots':
-          return <Text color={color}>{'●'.repeat(filled) + '○'.repeat(empty)}</Text>
-        case 'full':
-          return <Text color={color}>{'█'.repeat(filled) + '░'.repeat(empty)}</Text>
-        case 'ascii':
-          return <Text color={color}>[{'#'.repeat(filled) + '-'.repeat(empty)}]</Text>
-        case 'solid':
-          // Cells painted on the background; no colors falls back to blocks.
-          if (!color || !track) return <Text>{'█'.repeat(filled) + '░'.repeat(empty)}</Text>
-          return (
-            <Text>
-              <Text backgroundColor={color}>{' '.repeat(filled)}</Text>
-              <Text backgroundColor={track}>{' '.repeat(empty)}</Text>
-            </Text>
-          )
-        case 'smooth': {
-          const eighths = p > 0 ? Math.max(1, Math.round((p / 100) * width * 8)) : 0
-          const whole = Math.floor(eighths / 8)
-          const part = EIGHTHS[eighths % 8] ?? ''
-          const rest = width - whole - (part ? 1 : 0)
-          if (!color || !track) return <Text>{'█'.repeat(whole) + part + '░'.repeat(rest)}</Text>
-          return (
-            <Text backgroundColor={track}>
-              <Text color={color}>{'█'.repeat(whole) + part}</Text>
-              {' '.repeat(rest)}
-            </Text>
-          )
-        }
+      const painted = Boolean(color && track)
+      const glyphs: Record<string, [string, string]> = { blocks: ['▰', '▱'], dots: ['●', '○'], full: ['█', '░'], ascii: ['#', '-'] }
+      let cells: Cell[]
+      if (look.bar === 'smooth') {
+        const eighths = p > 0 ? Math.max(1, Math.round((p / 100) * width * 8)) : 0
+        const whole = Math.floor(eighths / 8)
+        const part = EIGHTHS[eighths % 8] ?? ''
+        cells = Array.from({ length: width }, (_, i): Cell =>
+          i < whole ? { ch: '█', fg: color, bg: track }
+            : i === whole && part ? { ch: part, fg: color, bg: track }
+            : { ch: painted ? ' ' : '░', bg: track })
+      } else if (look.bar === 'solid' && painted) {
+        cells = Array.from({ length: width }, (_, i): Cell => ({ ch: ' ', bg: i < filled ? color : track }))
+      } else {
+        // Solid with no colors falls back to full blocks.
+        const [fill, blank] = glyphs[look.bar] ?? glyphs.full as [string, string]
+        cells = Array.from({ length: width }, (_, i): Cell => ({ ch: i < filled ? fill : blank, fg: color }))
       }
+      if (marker !== undefined) {
+        const at = Math.min(width - 1, Math.max(1, Math.round((Math.min(100, marker) / 100) * width)))
+        const behind = look.bar === 'solid' && painted ? cells[at - 1]?.bg : look.bar === 'smooth' ? track : undefined
+        cells.splice(at, 0, { ch: ascii || look.bar === 'ascii' ? '|' : '┃', fg: hue('compact') ?? color, bg: behind })
+      }
+      // Runs of one style become one Text.
+      const runs: Cell[] = []
+      for (const cell of cells) {
+        const last = runs[runs.length - 1]
+        if (last && last.fg === cell.fg && last.bg === cell.bg) last.ch += cell.ch
+        else runs.push({ ...cell })
+      }
+      const drawn = runs.map(run => <Text color={run.fg} backgroundColor={run.bg}>{run.ch}</Text>)
+
+      return look.bar === 'ascii' ? <Text>[{drawn}]</Text> : <Text>{drawn}</Text>
     }
 
     // A bar item: label, bar, number and, by `reset=`, the time to reset.
-    const gauge = (item: LabelItem, key: ColorKey, percent: number, resetsAt: string | undefined, windowName: string | undefined) => {
+    const gauge = (
+      item: LabelItem, key: ColorKey, percent: number, resetsAt: string | undefined, windowName: string | undefined,
+      bar?: { percent: number; marker: number },
+    ) => {
       const color = tone(percent, key)
       const pieces: JSX.Element[] = []
       const label = look.labelText[item]
@@ -869,7 +902,7 @@ export const register: Register = on => {
             : <Text color={hue('label') ?? hue(key)} bold={look.labels === 'bold'}>{label}</Text>,
         )
       }
-      const shownBar = meter(percent, color)
+      const shownBar = bar ? meter(bar.percent, color, bar.marker) : meter(percent, color)
       if (shownBar) pieces.push(shownBar)
       const number = look.numbers === 'used' ? `${pct(percent)} used`
         : look.numbers === 'left' ? `${pct(100 - percent)} left`
@@ -916,9 +949,26 @@ export const register: Register = on => {
 
     const { percent, tokens, window } = usage.context
     if (percent !== undefined) {
-      if (shown.context) add('context', gauge('context', 'context', percent, undefined, 'context'))
-      if (shown.left) add('left', <Text color={tone(percent, 'context')}>{pct(100 - percent)} context left</Text>)
-      if (shown.tokens && tokens !== undefined) add('tokens', <Text {...mutedProps}>{kilo(tokens)}/{kilo(window)} tokens</Text>)
+      // With auto-compaction short of the whole window, `split` draws the bar
+      // over the whole window with a marker where compaction runs, and counts
+      // the percentage up to that point; `compact` draws only up to it.
+      const at = compaction && compaction.at < window && look.context !== 'window' ? compaction.at : undefined
+      const used = tokens ?? (percent / 100) * window
+      const toCompact = at === undefined ? percent : Math.min(100, (used / at) * 100)
+      const split = at !== undefined && look.context === 'split'
+        ? { percent: (used / window) * 100, marker: (at / window) * 100 }
+        : undefined
+      if (shown.context) add('context', gauge('context', 'context', toCompact, undefined, 'context', split))
+      if (shown.left) {
+        add('left', <Text color={tone(toCompact, 'context')}>{pct(100 - toCompact)} {at === undefined ? 'context left' : 'to auto-compact'}</Text>)
+      }
+      if (shown.tokens && tokens !== undefined) {
+        add('tokens',
+          <Text {...mutedProps}>
+            {kilo(tokens)}/{kilo(window)} tokens{compaction && compaction.at < window ? ` (compact ${kilo(compaction.at)})` : ''}
+          </Text>,
+        )
+      }
     }
 
     const windows = [
