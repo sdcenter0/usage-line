@@ -1,5 +1,6 @@
 import type { AgentInfo, On, SessionContextBreakdown, SessionMessagesValue, TurnStepResult } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
+import { rows } from '../hooks/measure'
 
 const HOUR = 3_600_000
 const NOW = Date.parse('2026-12-07T12:00:00Z')
@@ -271,11 +272,17 @@ type Engine = Parameters<TestBody>[0]
 // Register before the test's first `$` call.
 function activity(on: On) {
   const queue: Use[][] = []
-  const world = { agents: [] as Partial<AgentInfo>[], messages: [] as unknown[], reads: 0 }
+  const world = {
+    agents: [] as Partial<AgentInfo>[],
+    messages: [] as unknown[],
+    reads: 0,
+    usage: null as TurnStepResult['usage'],
+  }
   on('turn.step', async function* (_, e): AsyncGenerator<never, TurnStepResult> {
     const uses = queue.shift() ?? []
-    return { turnId: e.turnId, index: e.index, answer: '', toolUses: uses, stopReason: uses.length > 0 ? 'tool_use' : 'end_turn', usage: null }
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: uses, stopReason: uses.length > 0 ? 'tool_use' : 'end_turn', usage: world.usage }
   })
+  on('session.end', () => ({ sessionId: 's1' }))
   on('turn.start', (_, e) => ({ turnId: e.turnId }))
   on('turn.complete', () => ({ text: '' }))
   on('agent.list', () => ({ value: world.agents as AgentInfo[] }))
@@ -422,9 +429,47 @@ test('a row that wraps takes its rows from the room the activity lines have', as
   // The row is about 130 columns: 2 rows at 100, 3 at 60.
   expect((await lines($, { columns: 100, maxRows: 3 })).length).toBe(2)
   expect((await lines($, { columns: 60, maxRows: 3 })).length).toBe(1)
+  // The terminal wraps at spaces: at 44 columns the 130-column row takes 4
+  // rows, not the 3 its length alone gives.
+  expect((await lines($, { columns: 44, maxRows: 4 })).length).toBe(1)
+  expect((await lines($, { columns: 44, maxRows: 5 })).length).toBe(2)
   // A statusLine command's two lines come first: with the row, no room is left.
   expect((await lines($, { columns: 200, maxRows: 4, text: 'one' })).some(line => line.includes('Read'))).toBe(true)
   expect((await lines($, { columns: 200, maxRows: 3, text: 'one\ntwo' })).some(line => line.includes('Read'))).toBe(false)
+})
+
+test('rows wrap at spaces, count wide characters as two columns, and cut a long word', () => {
+  expect(rows('aaaa bbbb cccc', 9)).toBe(2)
+  expect(rows('aaaa bbbb cccc', 14)).toBe(1)
+  expect(rows('one\ntwo', 20)).toBe(2)
+  expect(rows('分支分支分支', 10)).toBe(2)
+  expect(rows('◐ ✓ ▸ ↻', 7)).toBe(1)
+  expect(rows('x'.repeat(25), 10)).toBe(3)
+  expect(rows('', 10)).toBe(1)
+})
+
+test('a /clear ends the old conversation\'s activity and stats, and keeps the effort', async ($, on) => {
+  session(on)
+  const { world, step } = activity(on)
+  await $.command.run(run('+tools +todos +last-turn'))
+  world.usage = { input_tokens: 1000, output_tokens: 50 } as TurnStepResult['usage']
+  await step($, [{
+    name: 'TodoWrite',
+    input: { todos: [{ content: 'Old task', activeForm: 'Doing the old task', status: 'in_progress' }] },
+  }])
+  world.usage = null
+  await step($, [{ name: 'Read', input: { file_path: 'a' } }])
+  const before = await lines($)
+  expect(before[0]).toContain('last 1k in / 50 out')
+  expect(before.slice(1)).toEqual(['◐ Read: a · ✓ TodoWrite', '▸ Doing the old task (0/1)'])
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } } as never)
+  const after = await lines($)
+  await step($, [{ name: 'Grep', input: { pattern: 'x' } }])
+  await $.session.end({ reason: 'resume', sessionId: 's2', resume: { id: 's2' } } as never)
+  expect(await lines($)).toHaveLength(1)
+  expect(after).toHaveLength(1)
+  expect(after[0]).toContain('last —')
+  expect(after[0]).toContain('[Opus 5.5 ◑ high]')
 })
 
 const keeps = async ($: Engine, text: string | null): Promise<boolean> => {

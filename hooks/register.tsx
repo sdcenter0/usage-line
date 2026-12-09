@@ -1,4 +1,6 @@
 import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
+import { type Activity, createActivity, oneLine, record, text } from './activity'
+import { columnsOf, drawnRows, plainText, rows, wrappedRows } from './measure'
 
 // A colored info row under the prompt, above the hint line: model, context and
 // the account's 5-hour and weekly windows, plus optional items. `/usage-line`
@@ -541,9 +543,8 @@ async function readGit($: EngineInterface): Promise<Git | undefined> {
 }
 
 // ---------------------------------------------------------------------------
-// Activity: what the main loop's tools, its subagents and its task list are
-// doing. Tools come from each step's response, so nothing hooks a tool call;
-// agents from `$.agent.list()`; tasks from the task tools' calls.
+// Activity lines: the main loop's tools and task list (./activity) and its
+// subagents, from `$.agent.list()`.
 
 const AGENT_REFRESH_MS = 5_000
 // Shown on the tools line: the running calls, then the most used finished ones.
@@ -551,110 +552,11 @@ const MAX_RUNNING = 2
 const MAX_DONE = 3
 const MAX_AGENTS = 2
 
-type ToolRun = { name: string; target: string }
-// A task: `id` is the task tools' own, absent on a `TodoWrite` list's.
-// `isNew` marks one `TaskCreate` asked for whose result is not read yet.
-type Task = { id?: string; content: string; active?: string; status: string; isNew?: boolean }
-
-const record = (value: unknown): Record<string, unknown> =>
-  value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
-const text = (value: unknown): string | undefined =>
-  typeof value === 'string' && value.trim() !== '' ? value : undefined
-
-// One line of model-written text, fit for the row: control characters out,
-// whitespace folded, cut to `max` characters.
-const oneLine = (value: string, max: number): string => {
-  const flat = value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim()
-
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
-}
-
-const baseName = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? path
-
-// A tool as the row names it (`mcp__server__tool` is `tool`), and what it works
-// on: a file name, a command, a pattern, a host.
-function toolRun(name: string, input: unknown): ToolRun {
-  const args = record(input)
-  const shown = /^mcp__.+__.+$/.test(name) ? name.split('__').pop() ?? name : name
-  const path = text(args.file_path) ?? text(args.notebook_path)
-  const url = text(args.url)
-  let host: string | undefined
-  try {
-    host = url ? new URL(url).host : undefined
-  } catch {
-    host = undefined
-  }
-  const target = path ? baseName(path)
-    : text(args.command) ?? text(args.pattern) ?? host ?? text(args.query) ?? text(args.description) ?? ''
-
-  return { name: shown, target: oneLine(target, 24) }
-}
-
-// Applies a task tool's call to the list: `TodoWrite` carries the whole list,
-// `TaskCreate` adds one (its id comes with its result, see `readTaskIds`),
-// `TaskUpdate` changes one by id.
-function applyTaskCall(tasks: Task[], name: string, input: unknown): Task[] {
-  const args = record(input)
-  if (name === 'TodoWrite' && Array.isArray(args.todos)) {
-    return args.todos.map((todo): Task => {
-      const one = record(todo)
-      return { content: text(one.content) ?? '', active: text(one.activeForm), status: text(one.status) ?? 'pending' }
-    })
-  }
-  if (name === 'TaskCreate') {
-    const subject = text(args.subject)
-    return subject ? [...tasks, { content: subject, active: text(args.activeForm), status: 'pending', isNew: true }] : tasks
-  }
-  if (name === 'TaskUpdate') {
-    const id = String(args.taskId ?? '')
-    return tasks.flatMap(task => {
-      if (task.id !== id) return [task]
-      if (args.status === 'deleted') return []
-      return [{
-        ...task,
-        status: text(args.status) ?? task.status,
-        content: text(args.subject) ?? task.content,
-        active: text(args.activeForm) ?? task.active,
-      }]
-    })
-  }
-
-  return tasks
-}
-
-const TASK_CREATED = /^Task #(\d+) created successfully/
-
-// Gives tasks created by the last step their ids, from its `TaskCreate`
-// results: the subject the call gave, and the id its result names. A create
-// with no such result (refused, failed) made no task, so it is dropped.
-async function readTaskIds($: EngineInterface, tasks: Task[]): Promise<Task[]> {
-  const messages = await $.session.messages({ as: 'api', last: 4 }).catch(() => [])
-  const subjects = new Map<string, string>()
-  const ids = new Map<string, string>()
-  for (const message of Array.isArray(messages) ? messages : []) {
-    for (const block of message.content ?? []) {
-      const one = record(block)
-      if (one.type === 'tool_use' && one.name === 'TaskCreate') {
-        const subject = text(record(one.input).subject)
-        if (subject && typeof one.id === 'string') subjects.set(one.id, subject)
-      }
-      if (one.type === 'tool_result' && typeof one.tool_use_id === 'string') {
-        const body = typeof one.content === 'string'
-          ? one.content
-          : Array.isArray(one.content) ? one.content.map(part => text(record(part).text) ?? '').join('') : ''
-        const id = TASK_CREATED.exec(body)?.[1]
-        const subject = subjects.get(one.tool_use_id)
-        if (id && subject) ids.set(subject, id)
-      }
-    }
-  }
-
-  return tasks.flatMap(task => {
-    if (!task.isNew) return [task]
-    const id = ids.get(task.content)
-
-    return id === undefined ? [] : [{ id, content: task.content, active: task.active, status: task.status }]
-  })
+// Ids for the tasks the last step created, when it created any: they come
+// with the calls' results, in the last messages.
+async function readTaskIds($: EngineInterface, activity: Activity): Promise<void> {
+  if (!activity.needsTaskIds()) return
+  activity.taskIdsRead(await $.session.messages({ as: 'api', last: 4 }).catch(() => []))
 }
 
 // Subagents still at work, oldest first.
@@ -673,15 +575,6 @@ const elapsed = (ms: number): string => {
   const hours = Math.floor(minutes / 60)
 
   return hours > 0 ? `${hours}h${minutes % 60}m` : minutes > 0 ? `${minutes}m${seconds % 60}s` : `${seconds}s`
-}
-
-// The text a drawing shows, all its pieces joined.
-const plainText = (node: unknown): string => {
-  if (typeof node === 'string' || typeof node === 'number') return String(node)
-  if (Array.isArray(node)) return node.map(plainText).join('')
-  const element = record(node)
-
-  return element.children === undefined ? text(record(element.props).label) ?? '' : plainText(element.children)
 }
 
 const span = (ms: number): string => {
@@ -735,25 +628,9 @@ async function cycleLook($: EngineInterface, what: LookKey): Promise<void> {
   await saveConfig($, config)
 }
 
-// How many rows a wrapping row of pieces `widths` wide takes in `columns`,
-// with `gap` columns between pieces.
-const wrappedRows = (widths: readonly number[], columns: number, gap: number): number => {
-  let rows = 1
-  let used = 0
-  for (const width of widths) {
-    const need = used === 0 ? width : used + gap + width
-    if (need > columns && used > 0) {
-      rows++
-      used = width
-    } else used = need
-  }
-
-  return rows
-}
-
 // What the terminal draws for a plain Button with a hotkey: `t: theme default`.
 const keyWidth = (key: { hotkey?: string; label: string }): number =>
-  (key.hotkey ? key.hotkey.length + 2 : 0) + key.label.length
+  (key.hotkey ? columnsOf(key.hotkey) + 2 : 0) + columnsOf(key.label)
 
 // The one command that gives this look: for sharing it, or keeping a copy.
 const lookCommand = ({ theme, look }: Config): string =>
@@ -851,31 +728,16 @@ export const register: Register = on => {
   // The checklist page on show, and the item the band's selection is on.
   let page = 0
   let focused: Item | undefined
-  // The effort the main loop's last request carried (`turn.step`).
-  let lastEffort: string | undefined
-  // The main loop's last answered request: tokens in and out, cache reads.
-  let lastStep: { input: number; output: number; cacheRead: number; cacheWrite: number } | undefined
+  // The main loop's tool calls, task list, last step's tokens and effort.
+  const activity = createActivity()
   // Git, read once a minute and after each turn rather than on every redraw.
   let git: Git | undefined
   // The auto-compact point, read with git rather than on every redraw.
   let compaction: Compaction | undefined
-  // The main loop's tool calls this turn: those its last step asked for, still
-  // running, and how many of each finished.
-  let running: ToolRun[] = []
-  const finished = new Map<string, number>()
-  // The task list as the task tools' calls left it.
-  let tasks: Task[] = []
   // Whether the agents line is on, as the last drawing found it, and whether
   // the last look found agents at work, so their line clears once.
   let isAgentsShown = false
   let hadAgents = false
-  // Whether the last step called TaskCreate, whose ids come with its results.
-  let isCreating = false
-  // The calls of the last step are done once the next step starts or the turn ends.
-  const finishTools = () => {
-    for (const run of running) finished.set(run.name, (finished.get(run.name) ?? 0) + 1)
-    running = []
-  }
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -904,38 +766,16 @@ export const register: Register = on => {
     return next(e)
   })
 
-  // Every main-loop request states the effort it is sent with, `/effort`
-  // changes included: remember it for the row.
+  // The main loop's steps and turns feed the activity; subagents' are skipped.
+  // Every request states the effort it is sent with, `/effort` changes included.
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId === undefined && e.effort !== undefined && String(e.effort) !== lastEffort) {
-      lastEffort = String(e.effort)
-      $.ui.invalidate('ui.render')
+    if (e.agentId === undefined) {
+      const isChanged = activity.stepStarted(e.effort)
+      await readTaskIds($, activity)
+      if (isChanged) $.ui.invalidate('ui.render')
     }
-    // A main-loop step carries the results of the last one's calls: those ran.
-    if (e.agentId === undefined && (running.length > 0 || isCreating)) {
-      finishTools()
-      if (isCreating) tasks = await readTaskIds($, tasks)
-      isCreating = false
-      $.ui.invalidate('ui.render')
-    }
-
     const result = yield* next(e)
-    if (e.agentId === undefined && result.toolUses.length > 0) {
-      running = result.toolUses.map(use => toolRun(use.name, use.input))
-      for (const use of result.toolUses) tasks = applyTaskCall(tasks, use.name, use.input)
-      isCreating = result.toolUses.some(use => use.name === 'TaskCreate')
-      $.ui.invalidate('ui.render')
-    }
-    if (e.agentId === undefined && result.usage) {
-      const used = result.usage
-      lastStep = {
-        input: used.input_tokens,
-        output: used.output_tokens,
-        cacheRead: used.cache_read_input_tokens ?? 0,
-        cacheWrite: used.cache_creation_input_tokens ?? 0,
-      }
-      $.ui.invalidate('ui.render')
-    }
+    if (e.agentId === undefined && activity.stepAnswered(result)) $.ui.invalidate('ui.render')
 
     return result
   })
@@ -943,8 +783,7 @@ export const register: Register = on => {
   // A new prompt starts the tools line over.
   on('turn.start', async ($, e, next) => {
     if (e.agentId === undefined) {
-      running = []
-      finished.clear()
+      activity.turnStarted()
       $.ui.invalidate('ui.render')
     }
 
@@ -953,11 +792,19 @@ export const register: Register = on => {
 
   on('turn.complete', async ($, e, next) => {
     if (e.agentId === undefined) {
-      finishTools()
-      if (isCreating) tasks = await readTaskIds($, tasks)
-      isCreating = false
+      activity.turnEnded()
+      await readTaskIds($, activity)
       $.ui.invalidate('ui.render')
     }
+
+    return next(e)
+  })
+
+  // The conversation ends (`/clear`, a resume, exit): its activity goes with
+  // it. A `/clear` starts the next one in this process with no session.start.
+  on('session.end', async ($, e, next) => {
+    activity.clear()
+    $.ui.invalidate('ui.render')
 
     return next(e)
   })
@@ -1081,30 +928,36 @@ export const register: Register = on => {
     // part and item as many rows as it wraps to at this width, one row kept
     // for the band. The width leaves out the padding and the band's `[-]`.
     const columns = Math.max(20, e.props.bodyColumns - 6)
-    // The title row counts the page keys, which show only with more than one
-    // page: at worst a row too many.
+    // The title row: its keys, measured and drawn from this one list. The
+    // page keys show only with more than one page, but are always counted:
+    // at worst a row too many.
     const titleKeys = [
-      { label: 'Configure usage line' }, { label: 'page 1/9' }, { hotkey: 'n', label: 'next page' }, { hotkey: 'p', label: 'previous page' },
-      { label: 'ctrl+↑ move up' }, { label: 'ctrl+↓ move down' }, { hotkey: 'r', label: 'reset' }, { hotkey: 'd', label: 'done' },
+      { key: 'next', hotkey: 'n', label: 'next page', isPaging: true, onPress: () => turnPage(1) },
+      { key: 'prev', hotkey: 'p', label: 'previous page', isPaging: true, onPress: () => turnPage(-1) },
+      { key: 'move-up', action: 'app:diffFileListUp', label: 'ctrl+↑ move up', onPress: () => move(-1) },
+      { key: 'move-down', action: 'app:diffFileListDown', label: 'ctrl+↓ move down', onPress: () => move(1) },
+      { key: 'reset', hotkey: 'r', label: 'reset', onPress: async () => saveConfig($, resetConfig(await loadConfig($))) },
+      { key: 'done', hotkey: 'd', label: 'done', onPress: () => done() },
     ]
-    const headRows = wrappedRows(titleKeys.map(keyWidth), columns, 2) +
+    const title = 'Configure usage line'
+    const headRows = wrappedRows([columnsOf(title), columnsOf('page 1/9'), ...titleKeys.map(keyWidth)], columns, 2) +
       wrappedRows(['Presets'.length, ...PRESET_NAMES.map((name, i) => keyWidth({ hotkey: String(i + 1), label: name }))], columns, 2) +
       wrappedRows(['Look'.length, ...lookKeys.map(keyWidth)], columns, 2) +
       wrappedRows(['Model'.length, ...itemKeys.map(keyWidth)], columns, 2) +
-      Math.ceil(hint.length / columns)
+      rows(hint, columns)
     const budget = Math.max(3, e.props.maxRows - headRows - 1)
     const paginate = (items: readonly Item[]): Item[][] => {
       const pages: Item[][] = [[]]
-      let rows = 0
+      let used = 0
       for (const name of items) {
-        const need = Math.ceil(itemLabel(name).length / columns)
+        const need = rows(itemLabel(name), columns)
         const last = pages[pages.length - 1] as Item[]
-        if (last.length > 0 && rows + need > budget) {
+        if (last.length > 0 && used + need > budget) {
           pages.push([name])
-          rows = need
+          used = need
         } else {
           last.push(name)
-          rows += need
+          used += need
         }
       }
       return pages
@@ -1136,14 +989,19 @@ export const register: Register = on => {
     return (
       <Box flexDirection="column" paddingX={1}>
         <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
-          <Text bold>Configure usage line</Text>
+          <Text bold>{title}</Text>
           {pageCount > 1 && <Text dimColor>page {page + 1}/{pageCount}</Text>}
-          {pageCount > 1 && <Button key="next" plain hotkey="n" label="next page" onPress={() => turnPage(1)} />}
-          {pageCount > 1 && <Button key="prev" plain hotkey="p" label="previous page" onPress={() => turnPage(-1)} />}
-          <Button key="move-up" plain dimColor action="app:diffFileListUp" label="ctrl+↑ move up" onPress={() => move(-1)} />
-          <Button key="move-down" plain dimColor action="app:diffFileListDown" label="ctrl+↓ move down" onPress={() => move(1)} />
-          <Button key="reset" plain hotkey="r" label="reset" onPress={async () => saveConfig($, resetConfig(await loadConfig($)))} />
-          <Button key="done" plain hotkey="d" label="done" onPress={done} />
+          {titleKeys.filter(one => pageCount > 1 || !one.isPaging).map(one => (
+            <Button
+              key={one.key}
+              plain
+              dimColor={one.action ? true : undefined}
+              hotkey={one.hotkey}
+              action={one.action}
+              label={one.label}
+              onPress={one.onPress}
+            />
+          ))}
         </Box>
         <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
           <Text dimColor>Presets</Text>
@@ -1312,6 +1170,7 @@ export const register: Register = on => {
       model = look.model === 'id' ? id : modelName(id)
       add('model', colored('model', look.badge ? `[${model}]` : model))
     }
+    const { running, finished, tasks, lastStep, effort: lastEffort } = activity.snapshot()
     if (shown.effort) {
       const level = lastEffort ?? (await settingsEffort($))
       if (level) {
@@ -1460,10 +1319,10 @@ export const register: Register = on => {
     if (parts.length === 0 && lines.size === 0) return drawnBeneath
     const row = parts.length > 0 ? <Box>{joined(parts)}</Box> : null
     // The room the status line has goes to what is beneath, then the row as
-    // the rows it wraps to, then the activity lines in order.
-    const width = Math.max(1, e.props.columns - 2)
-    const used = (e.props.text ? e.props.text.split('\n').length : beneath ? 1 : 0) +
-      (row ? Math.ceil(plainText(row).length / width) : 0)
+    // the rows it wraps to, then the activity lines in order. `columns` is
+    // the width the status line's text wraps at.
+    const width = Math.max(1, e.props.columns)
+    const used = (e.props.text ? rows(e.props.text, width) : drawnRows(beneath, width)) + drawnRows(row, width)
     const room = Math.max(0, e.props.maxRows - used)
     const below = order.filter(name => lines.has(name)).slice(0, room).map(name => <Box>{lines.get(name)}</Box>)
 
