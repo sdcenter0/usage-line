@@ -56,6 +56,7 @@ const run = (args: string) => ({
 async function row($: Parameters<TestBody>[0]): Promise<string> {
   const ui = await $.ui.mount(STATUS_LINE)
   const found = await ui.find({ type: 'Text' })
+  await ui.keepsBeneath()
   await ui.unmount()
 
   return found?.text ?? ''
@@ -293,9 +294,10 @@ function activity(on: On) {
   return { world, step }
 }
 
-async function lines($: Engine): Promise<string[]> {
-  const ui = await $.ui.mount(STATUS_LINE)
+async function lines($: Engine, props: { maxRows?: number; columns?: number; text?: string | null } = {}): Promise<string[]> {
+  const ui = await $.ui.mount({ ...STATUS_LINE, props: { ...STATUS_LINE.props, ...props } })
   const tree = await ui.drawn()
+  await ui.keepsBeneath()
   await ui.unmount()
   const flat = (node: unknown): string =>
     typeof node === 'string' ? node
@@ -304,7 +306,7 @@ async function lines($: Engine): Promise<string[]> {
         : ''
   const boxes = ((tree as { children?: unknown[] }).children ?? [])
 
-  return boxes.map(flat)
+  return boxes.map(flat).filter(line => line !== '')
 }
 
 test('the tools line shows the running calls and what finished this turn', async ($, on) => {
@@ -409,10 +411,79 @@ test('activity lines take only the room the status line has, and draw in ASCII',
   await $.command.run(run('theme ascii'))
   await step($, [{ name: 'Read', input: { file_path: 'a' } }])
   expect((await lines($)).slice(1)).toEqual(['* Read: a', '* Explore: Look (5s)'])
-  const ui = await $.ui.mount({ ...STATUS_LINE, props: { ...STATUS_LINE.props, maxRows: 2 } })
-  const tree = await ui.drawn()
+  expect((await lines($, { maxRows: 2 })).length).toBe(2)
+})
+
+test('a row that wraps takes its rows from the room the activity lines have', async ($, on) => {
+  session(on)
+  const { step } = activity(on)
+  await $.command.run(run('+tools'))
+  await step($, [{ name: 'Read', input: { file_path: 'a' } }])
+  // The row is about 130 columns: 2 rows at 100, 3 at 60.
+  expect((await lines($, { columns: 100, maxRows: 3 })).length).toBe(2)
+  expect((await lines($, { columns: 60, maxRows: 3 })).length).toBe(1)
+  // A statusLine command's two lines come first: with the row, no room is left.
+  expect((await lines($, { columns: 200, maxRows: 4, text: 'one' })).some(line => line.includes('Read'))).toBe(true)
+  expect((await lines($, { columns: 200, maxRows: 3, text: 'one\ntwo' })).some(line => line.includes('Read'))).toBe(false)
+})
+
+const keeps = async ($: Engine, text: string | null): Promise<boolean> => {
+  const ui = await $.ui.mount({ ...STATUS_LINE, props: { ...STATUS_LINE.props, text } })
+  const kept = await ui.keepsBeneath()
   await ui.unmount()
-  expect(((tree as { children?: unknown[] }).children ?? []).length).toBe(2)
+  return kept
+}
+
+test('the row keeps a statusLine command\'s output, and no empty row', async ($, on) => {
+  session(on)
+  expect(await keeps($, 'from a command')).toBe(true)
+  expect(await keeps($, null)).toBe(false)
+})
+
+const OTHER_MOD = {
+  name: 'other',
+  register: (on: On) => {
+    on('ui.render', { component: 'StatusLine' }, async ($, e) => {
+      const { Text } = $.ui.resolve(e)
+      return <Text>other mod</Text>
+    })
+  },
+}
+
+test('the row keeps another mod\'s drawing', { plugins: [OTHER_MOD] }, async ($, on) => {
+  session(on)
+  expect(await lines($)).toEqual(['other mod', expect.stringContaining('[Opus 5.5 ◑ high] · Context')])
+})
+
+const CHECKLIST = {
+  plugin: 'usage-line',
+  component: 'AbovePrompt',
+  surface: 'terminal',
+  props: { hasSurvey: false, isCollapsed: false, isWorking: false, maxRows: 20, bodyColumns: 200 },
+} as const
+
+test('the checklist has keys for model, effort, badge and pace', async ($, on) => {
+  const saved = session(on)
+  await $.command.run(run(''))
+  const ui = await $.ui.mount(CHECKLIST as never)
+  for (const key of ['look-model', 'look-effort', 'look-badge', 'look-pace']) await ui.press({ key })
+  await ui.unmount()
+  expect((saved.get('config') as { look: object }).look).toEqual({ model: 'id', effort: 'symbol', badge: 'off', pace: 'color' })
+})
+
+test('the checklist pages by the rows its head wraps to', async ($, on) => {
+  session(on)
+  await $.command.run(run(''))
+  const page = async (bodyColumns: number) => {
+    const ui = await $.ui.mount({ ...CHECKLIST, props: { ...CHECKLIST.props, bodyColumns } } as never)
+    const found = await ui.find({ text: /^page 1\/\d+$/ })
+    await ui.unmount()
+    return found?.text
+  }
+  // 25 one-row items under a 5-row head at 200 columns: 14 rows a page. At
+  // 60 the head wraps to 11 rows, leaving 8, and most items wrap to 2.
+  expect(await page(200)).toBe('page 1/2')
+  expect(await page(60)).toBe('page 1/5')
 })
 
 test('the activity items are off by default', async ($, on) => {

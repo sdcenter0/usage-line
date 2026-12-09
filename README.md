@@ -36,7 +36,7 @@ claude plugin install usage-line --marketplace sdcenter0/usage-line
 
 In the desktop app, click **+** next to the prompt box, then **Plugins**, **Add marketplace** with `sdcenter0/usage-line`, then **Add plugin**.
 
-If you already have a `statusLine` command, its output stays where it is, and the row is drawn under it.
+If you already have a `statusLine` command, its output stays where it is, and the row is drawn under it. So does what another mod draws there.
 
 ## Configure
 
@@ -52,6 +52,7 @@ If you already have a `statusLine` command, its output stays where it is, and th
 | `1`–`4` | apply a preset |
 | `n` / `p` | next / previous page |
 | `t` `b` `w` `s` `u` `c` `l` `o` | next theme, bar, width, separator, numbers, reset style, labels, colors on/off |
+| `m` `e` `g` `a` | next model name style, effort style, badge on/off, pace style |
 | `r` | reset items and look to the default |
 | `d` | close the checklist |
 

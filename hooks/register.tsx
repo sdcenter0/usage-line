@@ -675,6 +675,15 @@ const elapsed = (ms: number): string => {
   return hours > 0 ? `${hours}h${minutes % 60}m` : minutes > 0 ? `${minutes}m${seconds % 60}s` : `${seconds}s`
 }
 
+// The text a drawing shows, all its pieces joined.
+const plainText = (node: unknown): string => {
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(plainText).join('')
+  const element = record(node)
+
+  return element.children === undefined ? text(record(element.props).label) ?? '' : plainText(element.children)
+}
+
 const span = (ms: number): string => {
   const minutes = Math.floor(ms / 60_000)
   const hours = Math.floor(minutes / 60)
@@ -704,7 +713,9 @@ const resetConfig = (config: Config): Config =>
 
 // One step of a checklist key on the look: the next theme (which clears the
 // person's settings), or the next value of one setting.
-async function cycleLook($: EngineInterface, what: 'theme' | 'bar' | 'sep' | 'width' | 'reset' | 'numbers' | 'labels' | 'colors'): Promise<void> {
+type LookKey = 'theme' | 'bar' | 'sep' | 'width' | 'reset' | 'numbers' | 'labels' | 'colors' | 'model' | 'effort' | 'badge' | 'pace'
+
+async function cycleLook($: EngineInterface, what: LookKey): Promise<void> {
   const config = await loadConfig($)
   const look = resolveLook(config.theme, config.look)
   if (what === 'theme') {
@@ -716,9 +727,33 @@ async function cycleLook($: EngineInterface, what: 'theme' | 'bar' | 'sep' | 'wi
   else if (what === 'reset') config.look.reset = after(RESETS, look.reset)
   else if (what === 'numbers') config.look.numbers = after(NUMBERS, look.numbers)
   else if (what === 'labels') config.look.labels = after(LABELS, look.labels)
+  else if (what === 'model') config.look.model = after(MODELS, look.model)
+  else if (what === 'effort') config.look.effort = after(EFFORTS, look.effort)
+  else if (what === 'pace') config.look.pace = after(PACES, look.pace)
+  else if (what === 'badge') config.look.badge = look.badge ? 'off' : 'on'
   else config.look.colors = look.colors ? 'off' : 'on'
   await saveConfig($, config)
 }
+
+// How many rows a wrapping row of pieces `widths` wide takes in `columns`,
+// with `gap` columns between pieces.
+const wrappedRows = (widths: readonly number[], columns: number, gap: number): number => {
+  let rows = 1
+  let used = 0
+  for (const width of widths) {
+    const need = used === 0 ? width : used + gap + width
+    if (need > columns && used > 0) {
+      rows++
+      used = width
+    } else used = need
+  }
+
+  return rows
+}
+
+// What the terminal draws for a plain Button with a hotkey: `t: theme default`.
+const keyWidth = (key: { hotkey?: string; label: string }): number =>
+  (key.hotkey ? key.hotkey.length + 2 : 0) + key.label.length
 
 // The one command that gives this look: for sharing it, or keeping a copy.
 const lookCommand = ({ theme, look }: Config): string =>
@@ -1022,34 +1057,7 @@ export const register: Register = on => {
     const { shown, order } = config
     const look = resolveLook(config.theme, config.look)
     const width = Math.max(...ITEM_NAMES.map(name => name.length)) + 2
-    const aboutWidth = Math.max(...ITEM_NAMES.map(name => ITEMS[name].about.length))
-    // A band taller than its room scrolls, and then the arrows scroll it
-    // instead of moving the selection. So the list is cut into pages that
-    // fit: four rows go to the title, presets, look and the key hint.
-    const pageSize = Math.max(3, e.props.maxRows - 5)
-    const pages = Math.ceil(order.length / pageSize)
-    page = Math.min(page, pages - 1)
-    const onPage = order.slice(page * pageSize, (page + 1) * pageSize)
-    const turnPage = (delta: number) => {
-      page = (page + delta + pages) % pages
-      $.ui.invalidate('ui.render')
-    }
-    // ctrl+↑ / ctrl+↓ move the selected item: the two Buttons below borrow the
-    // diff view's file-list actions, which keybindings.json binds to those
-    // chords. A move across a page edge follows the item to its new page.
-    const move = async (delta: number) => {
-      const name = focused ?? onPage[0]
-      if (!name) return
-      await moveItem($, name, delta)
-      const at = (await loadConfig($)).order.indexOf(name)
-      page = Math.floor(at / pageSize)
-      $.ui.invalidate('ui.render')
-      await $.ui.focus({ requestId: e.requestId, key: `item-${name}` }).catch(() => undefined)
-    }
-    const done = () => {
-      isEditing = false
-      $.ui.invalidate('ui.render')
-    }
+    const itemLabel = (name: Item) => `${shown[name] ? '[x]' : '[ ]'} ${name.padEnd(width)}${ITEMS[name].about}`
     const lookKeys = [
       { what: 'theme', hotkey: 't', label: `theme ${config.theme}` },
       { what: 'bar', hotkey: 'b', label: `bar ${look.bar}` },
@@ -1060,20 +1068,84 @@ export const register: Register = on => {
       { what: 'labels', hotkey: 'l', label: `labels ${look.labels}` },
       { what: 'colors', hotkey: 'o', label: `colors ${look.colors ? 'on' : 'off'}` },
     ] as const
+    const itemKeys = [
+      { what: 'model', hotkey: 'm', label: `model ${look.model}` },
+      { what: 'effort', hotkey: 'e', label: `effort ${look.effort}` },
+      { what: 'badge', hotkey: 'g', label: `badge ${look.badge ? 'on' : 'off'}` },
+      { what: 'pace', hotkey: 'a', label: `pace ${look.pace}` },
+    ] as const
+    const hint = 'ctrl+x tab focus first · ↑↓ select · enter toggle · ctrl+↑↓ move the selected item'
+    // A band taller than its room scrolls, and then the arrows scroll it
+    // instead of moving the selection. So the list is cut into pages that
+    // fit under the head (title, presets, look and model keys, key hint), each
+    // part and item as many rows as it wraps to at this width, one row kept
+    // for the band. The width leaves out the padding and the band's `[-]`.
+    const columns = Math.max(20, e.props.bodyColumns - 6)
+    // The title row counts the page keys, which show only with more than one
+    // page: at worst a row too many.
+    const titleKeys = [
+      { label: 'Configure usage line' }, { label: 'page 1/9' }, { hotkey: 'n', label: 'next page' }, { hotkey: 'p', label: 'previous page' },
+      { label: 'ctrl+↑ move up' }, { label: 'ctrl+↓ move down' }, { hotkey: 'r', label: 'reset' }, { hotkey: 'd', label: 'done' },
+    ]
+    const headRows = wrappedRows(titleKeys.map(keyWidth), columns, 2) +
+      wrappedRows(['Presets'.length, ...PRESET_NAMES.map((name, i) => keyWidth({ hotkey: String(i + 1), label: name }))], columns, 2) +
+      wrappedRows(['Look'.length, ...lookKeys.map(keyWidth)], columns, 2) +
+      wrappedRows(['Model'.length, ...itemKeys.map(keyWidth)], columns, 2) +
+      Math.ceil(hint.length / columns)
+    const budget = Math.max(3, e.props.maxRows - headRows - 1)
+    const paginate = (items: readonly Item[]): Item[][] => {
+      const pages: Item[][] = [[]]
+      let rows = 0
+      for (const name of items) {
+        const need = Math.ceil(itemLabel(name).length / columns)
+        const last = pages[pages.length - 1] as Item[]
+        if (last.length > 0 && rows + need > budget) {
+          pages.push([name])
+          rows = need
+        } else {
+          last.push(name)
+          rows += need
+        }
+      }
+      return pages
+    }
+    const pages = paginate(order)
+    const pageCount = pages.length
+    page = Math.min(page, pageCount - 1)
+    const onPage = pages[page] ?? []
+    const turnPage = (delta: number) => {
+      page = (page + delta + pageCount) % pageCount
+      $.ui.invalidate('ui.render')
+    }
+    // ctrl+↑ / ctrl+↓ move the selected item: the two Buttons below borrow the
+    // diff view's file-list actions, which keybindings.json binds to those
+    // chords. A move across a page edge follows the item to its new page.
+    const move = async (delta: number) => {
+      const name = focused ?? onPage[0]
+      if (!name) return
+      await moveItem($, name, delta)
+      page = Math.max(0, paginate((await loadConfig($)).order).findIndex(one => one.includes(name)))
+      $.ui.invalidate('ui.render')
+      await $.ui.focus({ requestId: e.requestId, key: `item-${name}` }).catch(() => undefined)
+    }
+    const done = () => {
+      isEditing = false
+      $.ui.invalidate('ui.render')
+    }
 
     return (
       <Box flexDirection="column" paddingX={1}>
-        <Box flexDirection="row" gap={2}>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
           <Text bold>Configure usage line</Text>
-          {pages > 1 && <Text dimColor>page {page + 1}/{pages}</Text>}
-          {pages > 1 && <Button key="next" plain hotkey="n" label="next page" onPress={() => turnPage(1)} />}
-          {pages > 1 && <Button key="prev" plain hotkey="p" label="previous page" onPress={() => turnPage(-1)} />}
+          {pageCount > 1 && <Text dimColor>page {page + 1}/{pageCount}</Text>}
+          {pageCount > 1 && <Button key="next" plain hotkey="n" label="next page" onPress={() => turnPage(1)} />}
+          {pageCount > 1 && <Button key="prev" plain hotkey="p" label="previous page" onPress={() => turnPage(-1)} />}
           <Button key="move-up" plain dimColor action="app:diffFileListUp" label="ctrl+↑ move up" onPress={() => move(-1)} />
           <Button key="move-down" plain dimColor action="app:diffFileListDown" label="ctrl+↓ move down" onPress={() => move(1)} />
           <Button key="reset" plain hotkey="r" label="reset" onPress={async () => saveConfig($, resetConfig(await loadConfig($)))} />
           <Button key="done" plain hotkey="d" label="done" onPress={done} />
         </Box>
-        <Box flexDirection="row" gap={2}>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
           <Text dimColor>Presets</Text>
           {PRESET_NAMES.map((name, i) => (
             <Button key={`preset-${name}`} plain hotkey={String(i + 1)} label={name} onPress={() => applyPreset($, name)} />
@@ -1085,6 +1157,12 @@ export const register: Register = on => {
             <Button key={`look-${one.what}`} plain hotkey={one.hotkey} label={one.label} onPress={() => cycleLook($, one.what)} />
           ))}
         </Box>
+        <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
+          <Text dimColor>Model</Text>
+          {itemKeys.map(one => (
+            <Button key={`look-${one.what}`} plain hotkey={one.hotkey} label={one.label} onPress={() => cycleLook($, one.what)} />
+          ))}
+        </Box>
         <Text dimColor>
           <Text bold>ctrl+x tab</Text> focus first · <Text bold>↑↓</Text> select · <Text bold>enter</Text> toggle · <Text bold>ctrl+↑↓</Text> move the selected item
         </Text>
@@ -1093,7 +1171,7 @@ export const register: Register = on => {
             key={`item-${name}`}
             plain
             autoFocus={i === 0 ? true : undefined}
-            label={`${shown[name] ? '[x]' : '[ ]'} ${name.padEnd(width)}${ITEMS[name].about.padEnd(aboutWidth)}`}
+            label={itemLabel(name)}
             onPress={() => toggleItem($, name)}
           />
         ))}
@@ -1374,17 +1452,24 @@ export const register: Register = on => {
       drawn.splice(at + 1, 1)
     }
     const parts = drawn.map(name => segments.get(name) as JSX.Element)
-    // What room the status line has goes to the row first, then the activity
-    // lines in order.
-    const room = Math.max(0, e.props.maxRows - (e.props.text ? 1 : 0) - (parts.length > 0 ? 1 : 0))
-    const below = order.filter(name => lines.has(name)).slice(0, room).map(name => <Box>{lines.get(name)}</Box>)
-    if (parts.length === 0 && below.length === 0) return e.props.text ? next(e) : <Box />
-
+    // What is beneath (a statusLine command's output, another mod's drawing)
+    // stays, above the row. With neither, the engine's own drawing is an
+    // empty row, which would stand as a blank line: it is left out.
+    const drawnBeneath = await next(e)
+    const beneath = e.props.text || plainText(drawnBeneath) !== '' ? drawnBeneath : null
+    if (parts.length === 0 && lines.size === 0) return drawnBeneath
     const row = parts.length > 0 ? <Box>{joined(parts)}</Box> : null
+    // The room the status line has goes to what is beneath, then the row as
+    // the rows it wraps to, then the activity lines in order.
+    const width = Math.max(1, e.props.columns - 2)
+    const used = (e.props.text ? e.props.text.split('\n').length : beneath ? 1 : 0) +
+      (row ? Math.ceil(plainText(row).length / width) : 0)
+    const room = Math.max(0, e.props.maxRows - used)
+    const below = order.filter(name => lines.has(name)).slice(0, room).map(name => <Box>{lines.get(name)}</Box>)
 
     return (
       <Box flexDirection="column">
-        {e.props.text ? await next(e) : null}
+        {beneath}
         {row}
         {below}
       </Box>
