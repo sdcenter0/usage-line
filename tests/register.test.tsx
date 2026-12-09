@@ -1,4 +1,4 @@
-import type { On, SessionContextBreakdown } from 'claude-code'
+import type { AgentInfo, On, SessionContextBreakdown, SessionMessagesValue, TurnStepResult } from 'claude-code'
 import { expect, mock, test, type TestBody } from 'claude-code/testing'
 
 const HOUR = 3_600_000
@@ -257,4 +257,192 @@ test('no pace under 10% used', async ($, on) => {
 test('no pace without a reset time', async ($, on) => {
   session(on, {}, { five: { percent: 70 } })
   expect((await row($)).includes('5h ▰▰▰▰▰▰▱▱ 70% used ·')).toBe(true)
+})
+
+// ---------------------------------------------------------------------------
+// Activity lines
+
+type Use = { name: string; input: unknown }
+type Engine = Parameters<TestBody>[0]
+
+// The engine beneath for activity: each main-loop step answers the next
+// queued tool calls; agents and transcript rows as the test sets them.
+// Register before the test's first `$` call.
+function activity(on: On) {
+  const queue: Use[][] = []
+  const world = { agents: [] as Partial<AgentInfo>[], messages: [] as unknown[], reads: 0 }
+  on('turn.step', async function* (_, e): AsyncGenerator<never, TurnStepResult> {
+    const uses = queue.shift() ?? []
+    return { turnId: e.turnId, index: e.index, answer: '', toolUses: uses, stopReason: uses.length > 0 ? 'tool_use' : 'end_turn', usage: null }
+  })
+  on('turn.start', (_, e) => ({ turnId: e.turnId }))
+  on('turn.complete', () => ({ text: '' }))
+  on('agent.list', () => ({ value: world.agents as AgentInfo[] }))
+  on('session.messages', () => {
+    world.reads++
+    return { value: world.messages as SessionMessagesValue }
+  })
+  let index = 0
+  const step = async ($: Engine, uses: Use[]) => {
+    queue.push(uses)
+    const stream = $.turn.step({ turnId: 't1', index: index++, model: 'claude-opus-5-5', messageCount: 1 })
+    for await (const _ of stream) { /* drain */ }
+    await stream
+  }
+
+  return { world, step }
+}
+
+async function lines($: Engine): Promise<string[]> {
+  const ui = await $.ui.mount(STATUS_LINE)
+  const tree = await ui.drawn()
+  await ui.unmount()
+  const flat = (node: unknown): string =>
+    typeof node === 'string' ? node
+      : node && typeof node === 'object'
+        ? [((node as { text?: string }).text ?? ''), ...(((node as { children?: unknown[] }).children) ?? []).map(flat)].join('')
+        : ''
+  const boxes = ((tree as { children?: unknown[] }).children ?? [])
+
+  return boxes.map(flat)
+}
+
+test('the tools line shows the running calls and what finished this turn', async ($, on) => {
+  session(on)
+  const { step } = activity(on)
+  await $.command.run(run('+tools'))
+  await step($, [{ name: 'Read', input: { file_path: '/repo/a.ts' } }, { name: 'Read', input: { file_path: '/repo/b.ts' } }])
+  await step($, [{ name: 'Edit', input: { file_path: '/repo/hooks/register.tsx' } }])
+  expect((await lines($))[1]).toBe('◐ Edit: register.tsx · ✓ Read ×2')
+})
+
+test('tools name an MCP tool by its own name, a command by its text, and fold the rest into a count', async ($, on) => {
+  session(on)
+  const { step } = activity(on)
+  await $.command.run(run('+tools'))
+  await step($, [{ name: 'Grep', input: { pattern: 'x' } }, { name: 'Glob', input: { pattern: '*' } }])
+  await step($, [{ name: 'WebFetch', input: { url: 'https://example.com/a' } }, { name: 'Read', input: { file_path: 'a' } }])
+  await step($, [
+    { name: 'mcp__lab__ping', input: {} },
+    { name: 'Bash', input: { command: 'bun test --watch\nmore' } },
+    { name: 'Read', input: { file_path: 'b' } },
+  ])
+  expect((await lines($))[1]).toBe('◐ Bash: bun test --watch more · ◐ Read: b · ✓ Grep · ✓ Glob · ✓ WebFetch · +2 more')
+})
+
+test('a new prompt clears the tools line, and the turn end marks its calls done', async ($, on) => {
+  session(on)
+  const { step } = activity(on)
+  await $.command.run(run('+tools'))
+  await step($, [{ name: 'Read', input: { file_path: 'a' } }])
+  await $.turn.complete({ turnId: 't1', answer: '', durationMs: 1, isAborted: false, reason: 'answer' })
+  expect((await lines($))[1]).toBe('✓ Read')
+  await $.turn.start({ text: 'next', turnId: 't2' })
+  expect((await lines($)).length).toBe(1)
+})
+
+test('the agents line shows each running subagent, what it does and for how long', async ($, on) => {
+  session(on)
+  const { world } = activity(on)
+  world.agents = [
+    { id: 'a2', type: 'general-purpose', status: 'running', label: 'Writing the tests\nand more', startTime: NOW - 42_000 },
+    { id: 'a1', type: 'Explore', status: 'running', label: 'Finding auth code', startTime: NOW - 135_000 },
+    { id: 'a3', type: 'Plan', status: 'completed', label: 'Done', startTime: NOW - 500_000 },
+  ]
+  await $.command.run(run('+agents'))
+  expect((await lines($))[1]).toBe('◐ Explore: Finding auth code (2m15s) · ◐ general-purpose: Writing the tests (42s)')
+})
+
+test('the todos line follows the TodoWrite list', async ($, on) => {
+  session(on)
+  const { step } = activity(on)
+  await $.command.run(run('+todos'))
+  await step($, [{
+    name: 'TodoWrite',
+    input: {
+      todos: [
+        { content: 'Read the code', activeForm: 'Reading the code', status: 'completed' },
+        { content: 'Fix the pace test', activeForm: 'Fixing the pace test', status: 'in_progress' },
+        { content: 'Ship it', activeForm: 'Shipping it', status: 'pending' },
+      ],
+    },
+  }])
+  expect((await lines($))[1]).toBe('▸ Fixing the pace test (1/3)')
+})
+
+test('the todos line follows TaskCreate and TaskUpdate, ids read from the results', async ($, on) => {
+  session(on)
+  const { world, step } = activity(on)
+  await $.command.run(run('+todos'))
+  await step($, [
+    { name: 'TaskCreate', input: { subject: 'Read the code', activeForm: 'Reading the code' } },
+    { name: 'TaskCreate', input: { subject: 'Write the docs', activeForm: 'Writing the docs' } },
+  ])
+  expect((await lines($))[1]).toBe('▸ Read the code (0/2)')
+  world.messages = [
+    {
+      role: 'assistant',
+      content: [
+        { type: 'tool_use', id: 'u1', name: 'TaskCreate', input: { subject: 'Read the code' } },
+        { type: 'tool_use', id: 'u2', name: 'TaskCreate', input: { subject: 'Write the docs' } },
+      ],
+    },
+    {
+      role: 'user',
+      content: [
+        { type: 'tool_result', tool_use_id: 'u1', content: 'Task #7 created successfully: Read the code' },
+        { type: 'tool_result', tool_use_id: 'u2', content: [{ type: 'text', text: 'Task #8 created successfully: Write the docs' }] },
+      ],
+    },
+  ]
+  await step($, [{ name: 'TaskUpdate', input: { taskId: '7', status: 'completed' } }, { name: 'TaskUpdate', input: { taskId: '8', status: 'in_progress' } }])
+  expect((await lines($))[1]).toBe('▸ Writing the docs (1/2)')
+  await step($, [{ name: 'TaskUpdate', input: { taskId: '8', status: 'completed' } }])
+  expect((await lines($)).length).toBe(1)
+})
+
+test('activity lines take only the room the status line has, and draw in ASCII', async ($, on) => {
+  session(on)
+  const { world, step } = activity(on)
+  world.agents = [{ id: 'a1', type: 'Explore', status: 'running', label: 'Look', startTime: NOW - 5_000 }]
+  await $.command.run(run('+tools +agents'))
+  await $.command.run(run('theme ascii'))
+  await step($, [{ name: 'Read', input: { file_path: 'a' } }])
+  expect((await lines($)).slice(1)).toEqual(['* Read: a', '* Explore: Look (5s)'])
+  const ui = await $.ui.mount({ ...STATUS_LINE, props: { ...STATUS_LINE.props, maxRows: 2 } })
+  const tree = await ui.drawn()
+  await ui.unmount()
+  expect(((tree as { children?: unknown[] }).children ?? []).length).toBe(2)
+})
+
+test('the activity items are off by default', async ($, on) => {
+  session(on)
+  const { step, world } = activity(on)
+  world.agents = [{ id: 'a1', type: 'Explore', status: 'running', label: 'Look', startTime: NOW }]
+  await step($, [{ name: 'Read', input: { file_path: 'a' } }])
+  expect((await lines($)).length).toBe(1)
+})
+
+test('a TodoWrite list reads no transcript, and a create with no result is dropped', async ($, on) => {
+  session(on)
+  const { world, step } = activity(on)
+  await $.command.run(run('+todos'))
+  await step($, [{ name: 'TodoWrite', input: { todos: [{ content: 'One', activeForm: 'Doing one', status: 'in_progress' }] } }])
+  await step($, [{ name: 'Read', input: { file_path: 'a' } }])
+  await step($, [])
+  expect(world.reads).toBe(0)
+  await step($, [{ name: 'TodoWrite', input: { todos: [] } }, { name: 'TaskCreate', input: { subject: 'Refused' } }])
+  expect((await lines($))[1]).toBe('▸ Refused (0/1)')
+  await step($, [])
+  expect(world.reads).toBe(1)
+  expect((await lines($)).length).toBe(1)
+})
+
+test('activity lines draw with no row when only they are shown', async ($, on) => {
+  session(on)
+  const { step } = activity(on)
+  await $.command.run(run('preset minimal'))
+  await $.command.run(run('-context -5h -weekly +tools'))
+  await step($, [{ name: 'Read', input: { file_path: 'a' } }])
+  expect(await lines($)).toEqual(['◐ Read: a'])
 })

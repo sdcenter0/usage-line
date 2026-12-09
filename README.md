@@ -10,7 +10,8 @@ A Claude Code mod that adds one colored row under the prompt. It shows the model
 
 - **See your limits at a glance.** Context, 5-hour and weekly bars turn yellow at 70% and red at 90%.
 - **See trouble coming.** A plan window you are using up faster than it resets turns yellow or red early, with where it is heading: `48% used →112%`.
-- **Show what you need.** 22 items, from git branch to cache hit rate, and 4 presets.
+- **Show what you need.** 25 items, from git branch to cache hit rate, and 4 presets.
+- **Watch the work.** Optional lines under the row show the tools running, the subagents at work and the task in progress.
 - **Make it look your way.** 11 themes, 7 bar styles, and every color, label and separator can be changed.
 - **Configure it in place.** `/usage-line` opens a checklist above the prompt, and every change shows in the row at once.
 - **Keep your layout.** Your choice holds across sessions and survives updates of the mod.
@@ -106,7 +107,7 @@ Apply one with `/usage-line preset <name>`, or press `1`–`4` in the checklist.
 
 ![The minimal preset](screenshots/minimal.png)
 
-**`dev`**: git branch, uncommitted files and unpushed commits first, then the default items.
+**`dev`**: git branch, uncommitted files and unpushed commits first, then the default items, with the [activity lines](#activity) under the row.
 
 ![The dev preset](screenshots/dev.png)
 
@@ -163,7 +164,7 @@ A theme is a set of settings. Change any of them on top of the theme you picked:
 | `color.<key>` | `#rgb`, `#rrggbb` or a color name (`red`, `cyanBright`, ...) | one color of the palette, see below |
 | `label.<item>` | text up to 20 characters, `_` for a space | rename a bar label: `label.5h=Usage`, `label.weekly=This_week` |
 
-Palette keys for `color.<key>`: `sandbox`, `model` (model and effort), `git` (project, branch, changes, unpushed), `session` (session, duration, turns), `context`, `5h`, `weekly`, `spend`, `stats` (last-turn, cache, cost), `label`, `muted` (tokens, countdowns, version and separators; dim when unset), `track` (the empty part of `solid` and `smooth` bars), `compact` (the auto-compact marker), `warn` and `alert`.
+Palette keys for `color.<key>`: `sandbox`, `model` (model and effort), `git` (project, branch, changes, unpushed), `session` (session, duration, turns), `context`, `5h`, `weekly`, `spend`, `stats` (last-turn, cache, cost), `activity` (the tools, agents and todos lines), `label`, `muted` (tokens, countdowns, version and separators; dim when unset), `track` (the empty part of `solid` and `smooth` bars), `compact` (the auto-compact marker), `warn` and `alert`.
 
 ### Auto-compact
 
@@ -218,12 +219,33 @@ Picking a theme clears your own settings. Each command prints the one line that 
 | `cache` | prompt cache hit rate of the last request | off |
 | `cost` | session cost estimate | off |
 | `version` | Claude Code version | off |
+| `tools` | tools running and done this turn, on a line of its own, see [Activity](#activity) | off |
+| `agents` | subagents at work, on a line of its own | off |
+| `todos` | the task in progress and how many are done, on a line of its own | off |
 
 Notes:
 
 - The 5-hour and weekly items appear only when Claude Code reports plan limits (Pro and Max subscriptions).
 - The context items appear after the first reply of a session.
 - The git items read `git status` once a minute and after each turn, and show only inside a git repository.
+
+## Activity
+
+`tools`, `agents` and `todos` are drawn on lines of their own under the row, each only while it has something to show:
+
+![The activity lines under the row](screenshots/activity.png)
+
+```
+◐ Edit: register.tsx · ✓ Read ×3 · ✓ Grep ×2 · +1 more
+◐ Explore: Finding auth code (2m15s)
+▸ Fixing the pace test (2/5)
+```
+
+- **tools**: the main conversation's tool calls this turn. `◐` marks the calls Claude asked for in its latest step, with the file, command or pattern they work on, until the step's results go back (calls asked for together finish together); `✓` counts the finished ones by tool, most used first. Each new turn starts the line over: your next prompt, or a turn Claude takes on its own when a background command or agent reports back.
+- **agents**: each subagent still at work, with its type, what it reports doing, and how long it has run. The line refreshes every few seconds while one runs.
+- **todos**: the task in progress (or the next one) and how many of the list are done. It follows Claude's task list, and goes away once every task is done.
+
+Turn them on with `/usage-line +tools +agents +todos`, or the `dev` preset. When the status line has little room, the row comes first and the lines after it in item order. Under `glyphs=ascii` the marks are `*`, `+` and `>`.
 
 ## Update and uninstall
 
