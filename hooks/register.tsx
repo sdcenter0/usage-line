@@ -1,5 +1,5 @@
-import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
-import { type Activity, createActivity, oneLine, record, text } from './activity'
+import type { ElementConstructor, EngineInterface, Register, SessionRateLimit, TextProps } from 'claude-code'
+import { type Activity, type Snapshot, createActivity, oneLine, record, text } from './activity'
 import { columnsOf, drawnRows, plainText, rows, wrappedRows } from './measure'
 
 // A colored info row under the prompt, above the hint line: model, context and
@@ -17,12 +17,15 @@ const ITEMS = {
   model: { isOn: true, about: 'model name, e.g. Opus 5.5' },
   effort: { isOn: true, about: 'effort level, e.g. ◑ high' },
   project: { isOn: false, about: 'project folder name' },
-  branch: { isOn: false, about: 'git branch' },
+  branch: { isOn: false, about: 'git branch, in the warn color on main or master' },
   changes: { isOn: false, about: 'uncommitted files, e.g. ±7 (git repos only)' },
   unpushed: { isOn: false, about: 'commits not pushed, e.g. ↑2 (git repos only)' },
+  behind: { isOn: false, about: 'commits to pull, e.g. ↓3 (git repos only)' },
+  conflicts: { isOn: false, about: 'files with merge conflicts, while there are any' },
   session: { isOn: false, about: 'short session id' },
   duration: { isOn: false, about: 'how long the session has run' },
   turns: { isOn: false, about: 'turns so far' },
+  compactions: { isOn: false, about: 'times the conversation was compacted' },
   context: { isOn: true, about: 'context used, with a bar' },
   left: { isOn: false, about: 'context left' },
   tokens: { isOn: true, about: 'context tokens, e.g. 192k/1M tokens (compact 400k)' },
@@ -33,6 +36,7 @@ const ITEMS = {
   spend: { isOn: false, about: 'spend limit: Claude gateways only, empty on Pro/Max' },
   'last-turn': { isOn: false, about: 'tokens in/out of the last reply' },
   cache: { isOn: false, about: 'prompt cache hit rate of the last request' },
+  speed: { isOn: false, about: 'output speed of the last reply, e.g. 62 tok/s' },
   cost: { isOn: false, about: 'session cost estimate' },
   version: { isOn: false, about: 'Claude Code version' },
   tools: { isOn: false, about: 'tools running and done this turn, on a line of its own' },
@@ -50,7 +54,7 @@ const PRESETS: Record<string, { about: string; items: readonly Item[] }> = {
   dev: {
     about: 'sandbox and git first, activity under the row',
     items: [
-      'sandbox', 'branch', 'changes', 'unpushed', 'model', 'effort', 'context', 'tokens', '5h', '5h-reset', 'weekly', 'weekly-reset',
+      'sandbox', 'branch', 'changes', 'unpushed', 'behind', 'conflicts', 'model', 'effort', 'context', 'tokens', '5h', '5h-reset', 'weekly', 'weekly-reset',
       'tools', 'agents', 'todos',
     ],
   },
@@ -104,13 +108,13 @@ const SEPARATOR_NAMES = Object.keys(SEPARATORS)
 const COLOR_KEYS = {
   sandbox: 'sandbox item',
   model: 'model and effort',
-  git: 'project, branch, changes, unpushed',
-  session: 'session, duration, turns',
+  git: 'project, branch, changes, unpushed, behind',
+  session: 'session, duration, turns, compactions',
   context: 'context bar and number',
   '5h': '5-hour bar and number',
   weekly: 'weekly bar and number',
   spend: 'spend bar and number',
-  stats: 'last-turn, cache, cost',
+  stats: 'last-turn, cache, speed, cost',
   label: 'bar labels (labels=color uses the item hue)',
   muted: 'tokens, countdowns, version, separators (default: dim)',
   track: 'empty part of solid and smooth bars',
@@ -528,10 +532,13 @@ async function readCompaction($: EngineInterface): Promise<Compaction | undefine
   return { at: breakdown.autoCompactThreshold, window: usage.context.window }
 }
 
-type Git = { branch: string; changes: number; ahead: number }
+type Git = { branch: string; changes: number; ahead: number; behind: number; conflicts: number }
 
-// Branch, uncommitted files and unpushed commits in one `git status` call;
-// undefined outside a git working copy.
+// The status codes of a file with a merge conflict (`git status` short format).
+const CONFLICTS = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'])
+
+// Branch, uncommitted files, commits ahead and behind and conflicted files in
+// one `git status` call; undefined outside a git working copy.
 async function readGit($: EngineInterface): Promise<Git | undefined> {
   const root = await $.session.root()
   const run = await $.process
@@ -542,8 +549,10 @@ async function readGit($: EngineInterface): Promise<Git | undefined> {
   // `## main...origin/main [ahead 2, behind 1]`, or `## HEAD (no branch)`.
   const branch = head.replace(/^## /, '').split('...')[0]?.replace(/^No commits yet on /, '') ?? ''
   const ahead = Number(/ahead (\d+)/.exec(head)?.[1] ?? 0)
+  const behind = Number(/behind (\d+)/.exec(head)?.[1] ?? 0)
+  const conflicts = files.filter(file => CONFLICTS.has(file.slice(0, 2))).length
 
-  return { branch, changes: files.length, ahead }
+  return { branch, changes: files.length, ahead, behind, conflicts }
 }
 
 // ---------------------------------------------------------------------------
@@ -712,6 +721,330 @@ function applyWords(config: Config, words: readonly string[]): string[] {
   return refused
 }
 
+// ---------------------------------------------------------------------------
+// Drawing the row. The render reads what the shown items need (`readFacts`),
+// then each item draws itself from those facts (`DRAW`), in the saved order.
+// Adding an item is its entry in ITEMS, its draw here, and a read in
+// `readFacts` if it needs one.
+
+type Usage = Awaited<ReturnType<EngineInterface['session']['usage']>>
+type Agents = Awaited<ReturnType<typeof activeAgents>>
+
+// What the shown items are drawn from: read once per drawing.
+type Facts = {
+  usage: Usage
+  now: number
+  activity: Snapshot
+  git?: Git
+  compaction?: Compaction
+  sandbox?: string
+  modelId?: string
+  effortLevel?: string
+  root?: string
+  sessionId?: string
+  turns?: number
+  version?: string
+  agents: Agents
+}
+
+// Reads what the shown items need, and nothing for hidden ones.
+async function readFacts(
+  $: EngineInterface, shown: Shown, activity: Snapshot, git: Git | undefined, compaction: Compaction | undefined,
+): Promise<Facts> {
+  const [usage, now] = await Promise.all([$.session.usage(), $.clock.now()])
+  const facts: Facts = { usage, now, activity, git, compaction, agents: [] }
+  if (shown.sandbox) facts.sandbox = (await $.env.get('SANDBOX_VM_ID')) ?? (await $.env.get('HOSTNAME'))
+  if (shown.model) facts.modelId = await $.session.model()
+  if (shown.effort) facts.effortLevel = activity.effort ?? (await settingsEffort($))
+  if (shown.project) facts.root = await $.session.root()
+  if (shown.session) facts.sessionId = await $.session.id()
+  if (shown.turns) facts.turns = await $.session.turns()
+  if (shown.version) facts.version = (await $.session.version()).version
+  if (shown.agents) facts.agents = await activeAgents($)
+
+  return facts
+}
+
+// The look's way of drawing: colors, bars, the bar items, joined pieces.
+type Paint = ReturnType<typeof paint>
+
+function paint(Text: ElementConstructor<TextProps>, look: Look, now: number) {
+  const ascii = look.glyphs === 'ascii'
+  // A palette color, or none when colors are off.
+  const hue = (key: ColorKey): string | undefined => (look.colors ? look.palette[key] : undefined)
+  const tone = (percent: number, key: ColorKey): string | undefined =>
+    percent >= look.alert ? hue('alert') : percent >= look.warn ? hue('warn') : hue(key)
+  // Quiet text: the muted color if one is set, else dim.
+  const quiet = hue('muted')
+  const mutedProps = quiet ? { color: quiet } : { dimColor: true }
+  const colored = (key: ColorKey, value: string) => <Text color={hue(key)}>{value}</Text>
+  const muted = (value: string) => <Text {...mutedProps}>{value}</Text>
+  const between = separator(look)
+  const joined = (pieces: JSX.Element[]) => (
+    <Text>{pieces.map((piece, i) => <Text>{i > 0 && <Text {...mutedProps}>{between}</Text>}{piece}</Text>)}</Text>
+  )
+
+  // A bar: `percent` (0 to 100) of `look.width` cells, in the look's style.
+  // `marker`, a second percentage, adds a cell there: the auto-compact
+  // point on the context bar.
+  type Cell = { ch: string; fg?: string; bg?: string }
+  const meter = (percent: number, color: string | undefined, marker?: number): JSX.Element | undefined => {
+    if (look.bar === 'none') return undefined
+    const width = look.width
+    const p = Math.min(100, Math.max(0, percent))
+    // Any use at all fills a cell, so 3% never reads as empty.
+    const filled = p > 0 ? Math.max(1, Math.round((p / 100) * width)) : 0
+    const track = hue('track')
+    const painted = Boolean(color && track)
+    const glyphs: Record<string, [string, string]> = { blocks: ['▰', '▱'], dots: ['●', '○'], full: ['█', '░'], ascii: ['#', '-'] }
+    let cells: Cell[]
+    if (look.bar === 'smooth') {
+      const eighths = p > 0 ? Math.max(1, Math.round((p / 100) * width * 8)) : 0
+      const whole = Math.floor(eighths / 8)
+      const part = EIGHTHS[eighths % 8] ?? ''
+      cells = Array.from({ length: width }, (_, i): Cell =>
+        i < whole ? { ch: '█', fg: color, bg: track }
+          : i === whole && part ? { ch: part, fg: color, bg: track }
+          : { ch: painted ? ' ' : '░', bg: track })
+    } else if (look.bar === 'solid' && painted) {
+      cells = Array.from({ length: width }, (_, i): Cell => ({ ch: ' ', bg: i < filled ? color : track }))
+    } else {
+      // Solid with no colors falls back to full blocks.
+      const [fill, blank] = glyphs[look.bar] ?? glyphs.full as [string, string]
+      cells = Array.from({ length: width }, (_, i): Cell => ({ ch: i < filled ? fill : blank, fg: color }))
+    }
+    if (marker !== undefined) {
+      const at = Math.min(width - 1, Math.max(1, Math.round((Math.min(100, marker) / 100) * width)))
+      const behind = look.bar === 'solid' && painted ? cells[at - 1]?.bg : look.bar === 'smooth' ? track : undefined
+      cells.splice(at, 0, { ch: ascii || look.bar === 'ascii' ? '|' : '┃', fg: hue('compact') ?? color, bg: behind })
+    }
+    // Runs of one style become one Text.
+    const runs: Cell[] = []
+    for (const cell of cells) {
+      const last = runs[runs.length - 1]
+      if (last && last.fg === cell.fg && last.bg === cell.bg) last.ch += cell.ch
+      else runs.push({ ...cell })
+    }
+    const drawn = runs.map(run => <Text color={run.fg} backgroundColor={run.bg}>{run.ch}</Text>)
+
+    return look.bar === 'ascii' ? <Text>[{drawn}]</Text> : <Text>{drawn}</Text>
+  }
+
+  // How a projection to the window's end colors a bar: the alert color when
+  // it runs out before the reset, the warn color when it ends at alert= or
+  // over. Undefined when the pace gives no cause for either.
+  const paceColor = (projected: number | undefined): ColorKey | undefined =>
+    projected === undefined || look.pace === 'off' ? undefined
+      : projected > 100 ? 'alert' : projected >= look.alert ? 'warn' : undefined
+
+  // A bar item: label, bar, number and, by `reset=`, the time to reset.
+  const gauge = (
+    item: LabelItem, key: ColorKey, percent: number, resetsAt: string | undefined, windowName: string | undefined,
+    bar?: { percent: number; marker: number }, projected?: number,
+  ) => {
+    // The more severe of the level used and the pace.
+    const level = percent >= look.alert ? 'alert' : percent >= look.warn ? 'warn' : undefined
+    const pace = paceColor(projected)
+    const severity = level === 'alert' || pace === 'alert' ? 'alert' : level ?? pace
+    const color = severity ? hue(severity) : hue(key)
+    const pieces: JSX.Element[] = []
+    const label = look.labelText[item]
+    if (look.labels !== 'off' && label) {
+      pieces.push(
+        look.labels === 'dim'
+          ? <Text {...mutedProps}>{label}</Text>
+          : <Text color={hue('label') ?? hue(key)} bold={look.labels === 'bold'}>{label}</Text>,
+      )
+    }
+    const shownBar = bar ? meter(bar.percent, color, bar.marker) : meter(percent, color)
+    if (shownBar) pieces.push(shownBar)
+    const number = look.numbers === 'used' ? `${pct(percent)} used`
+      : look.numbers === 'left' ? `${pct(100 - percent)} left`
+      : look.numbers === 'plain' ? pct(percent) : ''
+    if (number) pieces.push(<Text color={color} bold={!look.colors && severity === 'alert'}>{number}</Text>)
+    // The projection itself, so the color has a reason and shows without color.
+    if (pace && look.pace === 'mark' && projected !== undefined && percent < 100) {
+      pieces.push(<Text color={color}>{ascii ? '->' : '→'}{pct(Math.min(projected, 999))}</Text>)
+    }
+    // Spend has no separate reset item, so its countdown always rides along.
+    const inline = look.reset !== 'item' || windowName === undefined
+    if (resetsAt && inline) {
+      const left = timeLeft(resetsAt, now, look.reset === 'window')
+      pieces.push(muted(look.reset === 'window' && windowName ? `(${left} / ${windowName})` : ascii ? `reset ${left}` : `↻${left}`))
+    }
+
+    return <Text>{pieces.map((piece, i) => <Text>{i > 0 && ' '}{piece}</Text>)}</Text>
+  }
+
+  return { Text, look, now, ascii, hue, tone, colored, muted, mutedProps, joined, gauge }
+}
+
+// The context window as the context items count it. With auto-compaction
+// short of the whole window, `split` draws the bar over the whole window with
+// a marker where compaction runs, and counts the percentage up to that point;
+// `compact` draws only up to it.
+function contextFigures(usage: Usage, compaction: Compaction | undefined, look: Look) {
+  const { percent, tokens, window } = usage.context
+  if (percent === undefined) return undefined
+  const at = compaction && compaction.at < window && look.context !== 'window' ? compaction.at : undefined
+  const used = tokens ?? (percent / 100) * window
+  const toCompact = at === undefined ? percent : Math.min(100, (used / at) * 100)
+  const split = at !== undefined && look.context === 'split'
+    ? { percent: (used / window) * 100, marker: (at / window) * 100 }
+    : undefined
+
+  return { at, tokens, window, toCompact, split }
+}
+
+// The plan windows: their bar item, limit kind, name, reset item and length.
+const WINDOWS = {
+  '5h': { kind: 'five_hour', span: '5h', ms: 5 * HOUR_MS },
+  weekly: { kind: 'seven_day', span: '7d', ms: 7 * 24 * HOUR_MS },
+} as const
+
+// What an item draws from: the look's paint, the facts, and what several
+// items share.
+type Draw = Paint & {
+  facts: Facts
+  context: ReturnType<typeof contextFigures>
+  // The model and effort as text, for the badge to join.
+  model?: string
+  effort?: string
+  // Until the first reply after a start or reload some items have no figure
+  // yet: they show a dash, so a checked item is visibly on.
+  dash: string
+  marks: { running: string; done: string; current: string; times: string; more: string }
+}
+
+// A countdown item: the time to a plan window's reset, unless the look draws
+// it inside the window's bar item.
+const countdown = (c: Draw, window: keyof typeof WINDOWS) => {
+  const limit = findLimit(c.facts.usage.rateLimits, WINDOWS[window].kind)
+  if (!limit?.resetsAt || c.look.reset !== 'item') return undefined
+
+  return c.muted(`${c.ascii ? 'reset ' : '↻'}${timeLeft(limit.resetsAt, c.now)}`)
+}
+
+const windowGauge = (c: Draw, window: keyof typeof WINDOWS) => {
+  const { kind, span, ms } = WINDOWS[window]
+  const limit = findLimit(c.facts.usage.rateLimits, kind)
+  if (!limit) return undefined
+  const projected = projectedUse(limit.percentUsed, limit.resetsAt, ms, c.now)
+
+  return c.gauge(window, window, limit.percentUsed, limit.resetsAt, span, undefined, projected)
+}
+
+const plural = (count: number, word: string): string => `${count} ${word}${count === 1 ? '' : 's'}`
+
+// Each item's drawing; undefined draws nothing. `tools`, `agents` and
+// `todos` draw lines of their own under the row.
+const DRAW: Record<Item, (c: Draw) => JSX.Element | undefined> = {
+  sandbox: c => (c.facts.sandbox ? c.colored('sandbox', c.facts.sandbox) : undefined),
+  model: c => (c.model === undefined ? undefined : c.colored('model', c.look.badge ? `[${c.model}]` : c.model)),
+  effort: c => (c.effort === undefined ? undefined : c.colored('model', c.effort)),
+  project: c => (c.facts.root === undefined ? undefined : c.colored('git', c.facts.root.split('/').filter(Boolean).pop() ?? c.facts.root)),
+  branch: c => {
+    const git = c.facts.git
+    return git && c.colored(PROTECTED_BRANCHES.includes(git.branch) ? 'warn' : 'git', git.branch)
+  },
+  changes: c => c.facts.git && c.colored('git', `${c.ascii ? '~' : '±'}${c.facts.git.changes}`),
+  unpushed: c => c.facts.git && c.colored('git', `${c.ascii ? '^' : '↑'}${c.facts.git.ahead}`),
+  behind: c => c.facts.git && c.colored('git', `${c.ascii ? 'v' : '↓'}${c.facts.git.behind}`),
+  conflicts: c => (c.facts.git && c.facts.git.conflicts > 0 ? c.colored('alert', plural(c.facts.git.conflicts, 'conflict')) : undefined),
+  session: c => (c.facts.sessionId === undefined ? undefined : c.colored('session', c.facts.sessionId.slice(0, 8))),
+  duration: c => c.colored('session', `${c.ascii ? '' : '⏱ '}${span(c.now - c.facts.usage.startedAt)}`),
+  turns: c => (c.facts.turns === undefined ? undefined : c.colored('session', plural(c.facts.turns, 'turn'))),
+  compactions: c => c.colored('session', plural(c.facts.activity.compactions, 'compaction')),
+  context: c => c.context && c.gauge('context', 'context', c.context.toCompact, undefined, 'context', c.context.split),
+  left: c => {
+    const context = c.context
+    if (!context) return undefined
+    const { Text } = c
+    return (
+      <Text color={c.tone(context.toCompact, 'context')}>
+        {pct(100 - context.toCompact)} {context.at === undefined ? 'context left' : 'to auto-compact'}
+      </Text>
+    )
+  },
+  tokens: c => {
+    const context = c.context
+    if (!context || context.tokens === undefined) return undefined
+    const compaction = c.facts.compaction
+    const point = compaction && compaction.at < context.window ? ` (compact ${kilo(compaction.at)})` : ''
+    return c.muted(`${kilo(context.tokens)}/${kilo(context.window)} tokens${point}`)
+  },
+  '5h': c => windowGauge(c, '5h'),
+  '5h-reset': c => countdown(c, '5h'),
+  weekly: c => windowGauge(c, 'weekly'),
+  'weekly-reset': c => countdown(c, 'weekly'),
+  spend: c => {
+    const spend = findLimit(c.facts.usage.rateLimits, 'spend_limit')
+    return spend && c.gauge('spend', 'spend', spend.percentUsed, spend.resetsAt, undefined)
+  },
+  'last-turn': c => {
+    const step = c.facts.activity.lastStep
+    const stepIn = step ? step.input + step.cacheRead + step.cacheWrite : 0
+    return c.colored('stats', `last ${step ? `${kilo(stepIn)} in / ${kilo(step.output)} out` : c.dash}`)
+  },
+  cache: c => {
+    const step = c.facts.activity.lastStep
+    const stepIn = step ? step.input + step.cacheRead + step.cacheWrite : 0
+    return c.colored('stats', `cache ${step && stepIn > 0 ? pct((step.cacheRead / stepIn) * 100) : c.dash}`)
+  },
+  speed: c => {
+    const speed = c.facts.activity.lastStep?.speed
+    return c.colored('stats', speed === undefined ? `${c.dash} tok/s` : `${Math.round(speed)} tok/s`)
+  },
+  cost: c => (c.facts.usage.cost ? c.colored('stats', `$${c.facts.usage.cost.usd.toFixed(2)}`) : undefined),
+  version: c => (c.facts.version === undefined ? undefined : c.muted(`v${c.facts.version}`)),
+  tools: c => {
+    const { running, finished } = c.facts.activity
+    if (running.length === 0 && finished.size === 0) return undefined
+    const { Text, marks } = c
+    const calls = running.slice(-MAX_RUNNING).map(run => (
+      <Text>
+        <Text color={c.hue('activity')}>{marks.running} {run.name}</Text>
+        {run.target ? <Text {...c.mutedProps}>: {run.target}</Text> : null}
+      </Text>
+    ))
+    const counts = [...finished].sort((a, b) => b[1] - a[1])
+    const past = counts.slice(0, MAX_DONE).map(([name, count]) => c.muted(`${marks.done} ${name}${count > 1 ? ` ${marks.times}${count}` : ''}`))
+    const hidden = Math.max(0, running.length - MAX_RUNNING) + Math.max(0, counts.length - MAX_DONE)
+    if (hidden > 0) past.push(c.muted(`${marks.more}${hidden} more`))
+    return c.joined([...calls, ...past])
+  },
+  agents: c => {
+    const agents = c.facts.agents
+    if (agents.length === 0) return undefined
+    const { Text, marks } = c
+    const pieces = agents.slice(0, MAX_AGENTS).map(agent => (
+      <Text>
+        <Text color={c.hue('activity')}>{marks.running} {oneLine(agent.type, 24)}</Text>
+        <Text {...c.mutedProps}>: {oneLine(agent.label.split('\n')[0] ?? '', 40)} ({elapsed(c.now - agent.startTime)})</Text>
+      </Text>
+    ))
+    if (agents.length > MAX_AGENTS) pieces.push(c.muted(`${marks.more}${agents.length - MAX_AGENTS} more`))
+    return c.joined(pieces)
+  },
+  todos: c => {
+    const tasks = c.facts.activity.tasks
+    const doneCount = tasks.filter(task => task.status === 'completed').length
+    const current = tasks.find(task => task.status === 'in_progress') ?? tasks.find(task => task.status === 'pending')
+    if (!current || doneCount === tasks.length) return undefined
+    const { Text, marks } = c
+    return (
+      <Text>
+        <Text color={c.hue('activity')}>{marks.current} {oneLine(current.status === 'in_progress' ? current.active ?? current.content : current.content, 60)}</Text>
+        <Text {...c.mutedProps}> ({doneCount}/{tasks.length})</Text>
+      </Text>
+    )
+  },
+}
+
+// Branches the branch item draws in the warn color: work there is usually
+// meant for a branch of its own.
+const PROTECTED_BRANCHES = ['main', 'master']
+
 export const register: Register = on => {
   // Whether the checklist band above the prompt is showing.
   let isEditing = false
@@ -758,14 +1091,25 @@ export const register: Register = on => {
 
   // The main loop's steps and turns feed the activity; subagents' are skipped.
   // Every request states the effort it is sent with, `/effort` changes included.
+  // A main-loop step is timed from its first streamed piece to its end, for
+  // the output speed.
   on('turn.step', async function* ($, e, next) {
-    if (e.agentId === undefined) {
-      const isChanged = activity.stepStarted(e.effort)
-      await readTaskIds($, activity)
-      if (isChanged) $.ui.invalidate('ui.render')
+    if (e.agentId !== undefined) return yield* next(e)
+    const isChanged = activity.stepStarted(e.effort)
+    await readTaskIds($, activity)
+    if (isChanged) $.ui.invalidate('ui.render')
+
+    const stream = next(e)
+    let firstAt: number | undefined
+    let piece = await stream.next()
+    while (!piece.done) {
+      firstAt ??= await $.clock.now()
+      yield piece.value
+      piece = await stream.next()
     }
-    const result = yield* next(e)
-    if (e.agentId === undefined && activity.stepAnswered(result)) $.ui.invalidate('ui.render')
+    const result = piece.value
+    const streamedMs = firstAt === undefined ? undefined : (await $.clock.now()) - firstAt
+    if (activity.stepAnswered(result, streamedMs)) $.ui.invalidate('ui.render')
 
     return result
   })
@@ -788,6 +1132,18 @@ export const register: Register = on => {
     }
 
     return next(e)
+  })
+
+  // A compaction of the main conversation that ran: not one computed ahead
+  // of time, not one refused.
+  on('session.compact', async ($, e, next) => {
+    const result = await next(e)
+    if (e.agentId === undefined && e.trigger !== 'precompute' && !('skip' in result)) {
+      activity.compacted()
+      $.ui.invalidate('ui.render')
+    }
+
+    return result
   })
 
   // The conversation ends (`/clear`, a resume, exit): its activity goes with
@@ -919,7 +1275,9 @@ export const register: Register = on => {
       { key: 'done', hotkey: 'd', label: 'done', onPress: () => done() },
     ]
     const title = 'Configure usage line'
-    const headRows = wrappedRows([columnsOf(title), columnsOf('page 1/9'), ...titleKeys.map(keyWidth)], columns, 2) +
+    // The page label at its widest: there are never more pages than items.
+    const widestPage = `page ${order.length}/${order.length}`
+    const headRows = wrappedRows([columnsOf(title), columnsOf(widestPage), ...titleKeys.map(keyWidth)], columns, 2) +
       wrappedRows(['Presets'.length, ...PRESET_NAMES.map((name, i) => keyWidth({ hotkey: String(i + 1), label: name }))], columns, 2) +
       wrappedRows(['Look'.length, ...lookKeys.map(keyWidth)], columns, 2) +
       wrappedRows(['Model'.length, ...itemKeys.map(keyWidth)], columns, 2) +
@@ -1025,268 +1383,35 @@ export const register: Register = on => {
     const config = await loadConfig($)
     const { shown, order } = config
     const look = resolveLook(config.theme, config.look)
-    const usage = await $.session.usage()
-    const now = await $.clock.now()
-    const ascii = look.glyphs === 'ascii'
-    const segments = new Map<Item, JSX.Element>()
-    const add = (item: Item, element: JSX.Element) => segments.set(item, element)
-
-    // A palette color, or none when colors are off.
-    const hue = (key: ColorKey): string | undefined => (look.colors ? look.palette[key] : undefined)
-    const tone = (percent: number, key: ColorKey): string | undefined =>
-      percent >= look.alert ? hue('alert') : percent >= look.warn ? hue('warn') : hue(key)
-    // Quiet text: the muted color if one is set, else dim.
-    const quiet = hue('muted')
-    const mutedProps = quiet ? { color: quiet } : { dimColor: true }
-    const colored = (key: ColorKey, text: string) => <Text color={hue(key)}>{text}</Text>
-
-    // A bar: `percent` (0 to 100) of `look.width` cells, in the look's style.
-    // `marker`, a second percentage, adds a cell there: the auto-compact
-    // point on the context bar.
-    type Cell = { ch: string; fg?: string; bg?: string }
-    const meter = (percent: number, color: string | undefined, marker?: number): JSX.Element | undefined => {
-      if (look.bar === 'none') return undefined
-      const width = look.width
-      const p = Math.min(100, Math.max(0, percent))
-      // Any use at all fills a cell, so 3% never reads as empty.
-      const filled = p > 0 ? Math.max(1, Math.round((p / 100) * width)) : 0
-      const track = hue('track')
-      const painted = Boolean(color && track)
-      const glyphs: Record<string, [string, string]> = { blocks: ['▰', '▱'], dots: ['●', '○'], full: ['█', '░'], ascii: ['#', '-'] }
-      let cells: Cell[]
-      if (look.bar === 'smooth') {
-        const eighths = p > 0 ? Math.max(1, Math.round((p / 100) * width * 8)) : 0
-        const whole = Math.floor(eighths / 8)
-        const part = EIGHTHS[eighths % 8] ?? ''
-        cells = Array.from({ length: width }, (_, i): Cell =>
-          i < whole ? { ch: '█', fg: color, bg: track }
-            : i === whole && part ? { ch: part, fg: color, bg: track }
-            : { ch: painted ? ' ' : '░', bg: track })
-      } else if (look.bar === 'solid' && painted) {
-        cells = Array.from({ length: width }, (_, i): Cell => ({ ch: ' ', bg: i < filled ? color : track }))
-      } else {
-        // Solid with no colors falls back to full blocks.
-        const [fill, blank] = glyphs[look.bar] ?? glyphs.full as [string, string]
-        cells = Array.from({ length: width }, (_, i): Cell => ({ ch: i < filled ? fill : blank, fg: color }))
-      }
-      if (marker !== undefined) {
-        const at = Math.min(width - 1, Math.max(1, Math.round((Math.min(100, marker) / 100) * width)))
-        const behind = look.bar === 'solid' && painted ? cells[at - 1]?.bg : look.bar === 'smooth' ? track : undefined
-        cells.splice(at, 0, { ch: ascii || look.bar === 'ascii' ? '|' : '┃', fg: hue('compact') ?? color, bg: behind })
-      }
-      // Runs of one style become one Text.
-      const runs: Cell[] = []
-      for (const cell of cells) {
-        const last = runs[runs.length - 1]
-        if (last && last.fg === cell.fg && last.bg === cell.bg) last.ch += cell.ch
-        else runs.push({ ...cell })
-      }
-      const drawn = runs.map(run => <Text color={run.fg} backgroundColor={run.bg}>{run.ch}</Text>)
-
-      return look.bar === 'ascii' ? <Text>[{drawn}]</Text> : <Text>{drawn}</Text>
-    }
-
-    // A bar item: label, bar, number and, by `reset=`, the time to reset.
-    // How a projection to the window's end colors a bar: the alert color when
-    // it runs out before the reset, the warn color when it ends at alert= or
-    // over. Undefined when the pace gives no cause for either.
-    const paceColor = (projected: number | undefined): ColorKey | undefined =>
-      projected === undefined || look.pace === 'off' ? undefined
-        : projected > 100 ? 'alert' : projected >= look.alert ? 'warn' : undefined
-
-    const gauge = (
-      item: LabelItem, key: ColorKey, percent: number, resetsAt: string | undefined, windowName: string | undefined,
-      bar?: { percent: number; marker: number }, projected?: number,
-    ) => {
-      // The more severe of the level used and the pace.
-      const level = percent >= look.alert ? 'alert' : percent >= look.warn ? 'warn' : undefined
-      const pace = paceColor(projected)
-      const severity = level === 'alert' || pace === 'alert' ? 'alert' : level ?? pace
-      const color = severity ? hue(severity) : hue(key)
-      const pieces: JSX.Element[] = []
-      const label = look.labelText[item]
-      if (look.labels !== 'off' && label) {
-        pieces.push(
-          look.labels === 'dim'
-            ? <Text {...mutedProps}>{label}</Text>
-            : <Text color={hue('label') ?? hue(key)} bold={look.labels === 'bold'}>{label}</Text>,
-        )
-      }
-      const shownBar = bar ? meter(bar.percent, color, bar.marker) : meter(percent, color)
-      if (shownBar) pieces.push(shownBar)
-      const number = look.numbers === 'used' ? `${pct(percent)} used`
-        : look.numbers === 'left' ? `${pct(100 - percent)} left`
-        : look.numbers === 'plain' ? pct(percent) : ''
-      if (number) pieces.push(<Text color={color} bold={!look.colors && severity === 'alert'}>{number}</Text>)
-      // The projection itself, so the color has a reason and shows without color.
-      if (pace && look.pace === 'mark' && projected !== undefined && percent < 100) {
-        pieces.push(<Text color={color}>{ascii ? '->' : '→'}{pct(Math.min(projected, 999))}</Text>)
-      }
-      // Spend has no separate reset item, so its countdown always rides along.
-      const inline = look.reset !== 'item' || windowName === undefined
-      if (resetsAt && inline) {
-        const left = timeLeft(resetsAt, now, look.reset === 'window')
-        pieces.push(
-          <Text {...mutedProps}>
-            {look.reset === 'window' && windowName ? `(${left} / ${windowName})` : ascii ? `reset ${left}` : `↻${left}`}
-          </Text>,
-        )
-      }
-
-      return <Text>{pieces.map((piece, i) => <Text>{i > 0 && ' '}{piece}</Text>)}</Text>
-    }
-
-    if (shown.sandbox) {
-      const sandbox = (await $.env.get('SANDBOX_VM_ID')) ?? (await $.env.get('HOSTNAME'))
-      if (sandbox) add('sandbox', colored('sandbox', sandbox))
-    }
+    isAgentsShown = shown.agents
+    const facts = await readFacts($, shown, activity.snapshot(), git, compaction)
+    const drawing = paint(Text, look, facts.now)
     // Model and effort are kept as text too: with badge=on they join into
     // one `[Opus 5.5 ◑ high]` item when they sit next to each other.
-    let model: string | undefined
-    let effort: string | undefined
-    if (shown.model) {
-      const id = await $.session.model()
-      model = look.model === 'id' ? id : modelName(id)
-      add('model', colored('model', look.badge ? `[${model}]` : model))
+    const c: Draw = {
+      ...drawing,
+      facts,
+      context: contextFigures(facts.usage, facts.compaction, look),
+      model: facts.modelId === undefined ? undefined : look.model === 'id' ? facts.modelId : modelName(facts.modelId),
+      effort: facts.effortLevel ? effortText(facts.effortLevel, look) : undefined,
+      dash: drawing.ascii ? '-' : '—',
+      marks: drawing.ascii
+        ? { running: '*', done: '+', current: '>', times: 'x', more: '+' }
+        : { running: '◐', done: '✓', current: '▸', times: '×', more: '+' },
     }
-    const { running, finished, tasks, lastStep, effort: lastEffort } = activity.snapshot()
-    if (shown.effort) {
-      const level = lastEffort ?? (await settingsEffort($))
-      if (level) {
-        effort = effortText(level, look)
-        add('effort', colored('model', effort))
-      }
-    }
-    if (shown.project) {
-      const root = await $.session.root()
-      add('project', colored('git', root.split('/').filter(Boolean).pop() ?? root))
-    }
-    if (git) {
-      if (shown.branch) add('branch', colored('git', git.branch))
-      if (shown.changes) add('changes', colored('git', `${ascii ? '~' : '±'}${git.changes}`))
-      if (shown.unpushed) add('unpushed', colored('git', `${ascii ? '^' : '↑'}${git.ahead}`))
-    }
-    if (shown.session) add('session', colored('session', (await $.session.id()).slice(0, 8)))
-    if (shown.duration) add('duration', colored('session', `${ascii ? '' : '⏱ '}${span(now - usage.startedAt)}`))
-    if (shown.turns) {
-      const turns = await $.session.turns()
-      add('turns', colored('session', `${turns} ${turns === 1 ? 'turn' : 'turns'}`))
-    }
-
-    const { percent, tokens, window } = usage.context
-    if (percent !== undefined) {
-      // With auto-compaction short of the whole window, `split` draws the bar
-      // over the whole window with a marker where compaction runs, and counts
-      // the percentage up to that point; `compact` draws only up to it.
-      const at = compaction && compaction.at < window && look.context !== 'window' ? compaction.at : undefined
-      const used = tokens ?? (percent / 100) * window
-      const toCompact = at === undefined ? percent : Math.min(100, (used / at) * 100)
-      const split = at !== undefined && look.context === 'split'
-        ? { percent: (used / window) * 100, marker: (at / window) * 100 }
-        : undefined
-      if (shown.context) add('context', gauge('context', 'context', toCompact, undefined, 'context', split))
-      if (shown.left) {
-        add('left', <Text color={tone(toCompact, 'context')}>{pct(100 - toCompact)} {at === undefined ? 'context left' : 'to auto-compact'}</Text>)
-      }
-      if (shown.tokens && tokens !== undefined) {
-        add('tokens',
-          <Text {...mutedProps}>
-            {kilo(tokens)}/{kilo(window)} tokens{compaction && compaction.at < window ? ` (compact ${kilo(compaction.at)})` : ''}
-          </Text>,
-        )
-      }
-    }
-
-    const windows = [
-      { item: '5h', kind: 'five_hour', span: '5h', reset: '5h-reset', ms: 5 * HOUR_MS },
-      { item: 'weekly', kind: 'seven_day', span: '7d', reset: 'weekly-reset', ms: 7 * 24 * HOUR_MS },
-    ] as const
-    for (const one of windows) {
-      const limit = findLimit(usage.rateLimits, one.kind)
-      if (!limit) continue
-      if (shown[one.item]) {
-        const projected = projectedUse(limit.percentUsed, limit.resetsAt, one.ms, now)
-        add(one.item, gauge(one.item, one.item, limit.percentUsed, limit.resetsAt, one.span, undefined, projected))
-      }
-      // The reset countdown is an item of its own, placed wherever it is put,
-      // unless the look draws it inside the bar item.
-      if (shown[one.reset] && limit.resetsAt && look.reset === 'item') {
-        add(one.reset, <Text {...mutedProps}>{ascii ? 'reset ' : '↻'}{timeLeft(limit.resetsAt, now)}</Text>)
-      }
-    }
-
-    const spend = findLimit(usage.rateLimits, 'spend_limit')
-    if (shown.spend && spend) add('spend', gauge('spend', 'spend', spend.percentUsed, spend.resetsAt, undefined))
-
-    // Until the first reply after a start or reload these have no figure yet:
-    // show a dash, so a checked item is visibly on.
-    const dash = ascii ? '-' : '—'
-    const stepIn = lastStep ? lastStep.input + lastStep.cacheRead + lastStep.cacheWrite : 0
-    if (shown['last-turn']) {
-      add('last-turn', colored('stats', `last ${lastStep ? `${kilo(stepIn)} in / ${kilo(lastStep.output)} out` : dash}`))
-    }
-    if (shown.cache) {
-      add('cache', colored('stats', `cache ${lastStep && stepIn > 0 ? pct((lastStep.cacheRead / stepIn) * 100) : dash}`))
-    }
-    if (shown.cost && usage.cost) add('cost', colored('stats', `$${usage.cost.usd.toFixed(2)}`))
-    if (shown.version) add('version', <Text {...mutedProps}>v{(await $.session.version()).version}</Text>)
-
-    // Activity: lines of their own under the row, in the order of their items.
+    const segments = new Map<Item, JSX.Element>()
     const lines = new Map<Item, JSX.Element>()
-    const between = separator(look)
-    const marks = ascii
-      ? { running: '*', done: '+', current: '>', times: 'x', more: '+' }
-      : { running: '◐', done: '✓', current: '▸', times: '×', more: '+' }
-    const joined = (pieces: JSX.Element[]) => (
-      <Text>{pieces.map((piece, i) => <Text>{i > 0 && <Text {...mutedProps}>{between}</Text>}{piece}</Text>)}</Text>
-    )
-    if (shown.tools && (running.length > 0 || finished.size > 0)) {
-      const calls = running.slice(-MAX_RUNNING).map(run => (
-        <Text>
-          <Text color={hue('activity')}>{marks.running} {run.name}</Text>
-          {run.target ? <Text {...mutedProps}>: {run.target}</Text> : null}
-        </Text>
-      ))
-      const counts = [...finished].sort((a, b) => b[1] - a[1])
-      const past = counts.slice(0, MAX_DONE).map(([name, count]) => (
-        <Text {...mutedProps}>{marks.done} {name}{count > 1 ? ` ${marks.times}${count}` : ''}</Text>
-      ))
-      const hidden = Math.max(0, running.length - MAX_RUNNING) + Math.max(0, counts.length - MAX_DONE)
-      if (hidden > 0) past.push(<Text {...mutedProps}>{marks.more}{hidden} more</Text>)
-      lines.set('tools', joined([...calls, ...past]))
+    for (const name of order) {
+      const element = shown[name] ? DRAW[name](c) : undefined
+      if (element) (ACTIVITY_ITEMS.includes(name) ? lines : segments).set(name, element)
     }
-    isAgentsShown = shown.agents
-    if (shown.agents) {
-      const agents = await activeAgents($)
-      if (agents.length > 0) {
-        const pieces = agents.slice(0, MAX_AGENTS).map(agent => (
-          <Text>
-            <Text color={hue('activity')}>{marks.running} {oneLine(agent.type, 24)}</Text>
-            <Text {...mutedProps}>: {oneLine(agent.label.split('\n')[0] ?? '', 40)} ({elapsed(now - agent.startTime)})</Text>
-          </Text>
-        ))
-        if (agents.length > MAX_AGENTS) pieces.push(<Text {...mutedProps}>{marks.more}{agents.length - MAX_AGENTS} more</Text>)
-        lines.set('agents', joined(pieces))
-      }
-    }
-    if (shown.todos) {
-      const doneCount = tasks.filter(task => task.status === 'completed').length
-      const current = tasks.find(task => task.status === 'in_progress') ?? tasks.find(task => task.status === 'pending')
-      if (current && doneCount < tasks.length) {
-        lines.set('todos',
-          <Text>
-            <Text color={hue('activity')}>{marks.current} {oneLine(current.status === 'in_progress' ? current.active ?? current.content : current.content, 60)}</Text>
-            <Text {...mutedProps}> ({doneCount}/{tasks.length})</Text>
-          </Text>,
-        )
-      }
-    }
+    const { colored, joined } = drawing
 
-    const drawn = order.filter(name => segments.has(name) && !ACTIVITY_ITEMS.includes(name))
+    const drawn = order.filter(name => segments.has(name))
     // The badge: an effort drawn right after the model joins it.
     const at = drawn.indexOf('model')
-    if (look.badge && model !== undefined && effort !== undefined && at >= 0 && drawn[at + 1] === 'effort') {
-      segments.set('model', colored('model', `[${model} ${effort}]`))
+    if (look.badge && c.model !== undefined && c.effort !== undefined && at >= 0 && drawn[at + 1] === 'effort') {
+      segments.set('model', colored('model', `[${c.model} ${c.effort}]`))
       drawn.splice(at + 1, 1)
     }
     const parts = drawn.map(name => segments.get(name) as JSX.Element)

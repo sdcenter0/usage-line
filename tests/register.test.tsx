@@ -1,5 +1,6 @@
-import type { AgentInfo, On, SessionContextBreakdown, SessionMessagesValue, TurnStepResult } from 'claude-code'
-import { expect, mock, test, type TestBody } from 'claude-code/testing'
+import type { AgentInfo, On, SessionContextBreakdown, SessionMessage, SessionMessagesValue, TurnStepChunk, TurnStepResult } from 'claude-code'
+import { expect, mock, test, type MockClock, type TestBody } from 'claude-code/testing'
+import { createActivity } from '../hooks/activity'
 import { rows } from '../hooks/measure'
 
 const HOUR = 3_600_000
@@ -17,6 +18,9 @@ const STATUS_LINE = {
 // Returns the mod's store, to read what it saved.
 type Limits = { five?: { percent: number; left?: number }; model?: string }
 
+// The clock the last `session` call mocked, for a test that moves it.
+let clock: MockClock
+
 function session(on: On, store: Record<string, unknown> = {}, given: Limits = {}): Map<string, unknown> {
   const five = given.five ?? { percent: 49, left: HOUR + 9 * 60_000 }
   const saved = new Map(Object.entries(store))
@@ -25,7 +29,7 @@ function session(on: On, store: Record<string, unknown> = {}, given: Limits = {}
     saved.set(e.key, e.value)
     return { value: undefined }
   })
-  mock.clock(on, { now: NOW })
+  clock = mock.clock(on, { now: NOW })
   mock.env(on, {})
   on('session.model', () => ({ value: given.model ?? 'claude-opus-5-5' }))
   on('settings.read', () => ({ value: { effortLevel: 'high' } }))
@@ -472,6 +476,130 @@ test('a /clear ends the old conversation\'s activity and stats, and keeps the ef
   expect(after[0]).toContain('[Opus 5.5 ◑ high]')
 })
 
+test('speed is the last reply\'s output over the time it streamed, with none for a short one', async ($, on) => {
+  session(on)
+  // Each step streams one piece, then takes `ms` more to end, writing `out`.
+  const steps = [{ ms: 2000, out: 124 }, { ms: 200, out: 30 }]
+  on('turn.step', async function* (_, e): AsyncGenerator<TurnStepChunk, TurnStepResult> {
+    const { ms, out } = steps.shift() ?? { ms: 0, out: 0 }
+    await clock.advance(10)
+    yield { kind: 'text', index: 0, text: 'ok' }
+    await clock.advance(ms)
+    return {
+      turnId: e.turnId, index: e.index, answer: 'ok', toolUses: [], stopReason: 'end_turn',
+      usage: { input_tokens: 10, output_tokens: out } as TurnStepResult['usage'],
+    }
+  })
+  await $.command.run(run('preset minimal'))
+  await $.command.run(run('+speed'))
+  expect(await row($)).toContain('— tok/s')
+  const step = async (index: number) => {
+    const stream = $.turn.step({ turnId: 't1', index, model: 'claude-opus-5-5', messageCount: 1 })
+    for await (const _ of stream) { /* drain */ }
+    await stream
+  }
+  await step(0)
+  expect(await row($)).toContain('62 tok/s')
+  await step(1)
+  expect(await row($)).toContain('— tok/s')
+})
+
+test('a reply cut off before its count has no speed', () => {
+  const activity = createActivity()
+  const answer = (output: number): TurnStepResult => ({
+    turnId: 't1', index: 0, answer: '', toolUses: [], stopReason: 'end_turn',
+    usage: { input_tokens: 10, output_tokens: output } as TurnStepResult['usage'],
+  })
+  activity.stepAnswered(answer(124), 2000)
+  expect(activity.snapshot().lastStep?.speed).toBe(62)
+  activity.stepAnswered(answer(0), 2000)
+  expect(activity.snapshot().lastStep?.speed).toBeUndefined()
+  activity.stepAnswered(answer(124))
+  expect(activity.snapshot().lastStep?.speed).toBeUndefined()
+})
+
+test('a reply stopped midway closes the stream beneath it', async ($, on) => {
+  session(on)
+  const world = { isClosed: false }
+  on('turn.step', async function* (_, e): AsyncGenerator<TurnStepChunk, TurnStepResult> {
+    try {
+      yield { kind: 'text', index: 0, text: 'one' }
+      yield { kind: 'text', index: 0, text: 'two' }
+      return { turnId: e.turnId, index: e.index, answer: 'onetwo', toolUses: [], stopReason: 'end_turn', usage: null }
+    } finally {
+      world.isClosed = true
+    }
+  })
+  const stream = $.turn.step({ turnId: 't1', index: 0, model: 'claude-opus-5-5', messageCount: 1 })
+  await stream.next()
+  await stream.return(undefined as never)
+  expect(world.isClosed).toBe(true)
+})
+
+test('compactions count the main conversation\'s, not ones ahead of time or refused, and /clear starts over', async ($, on) => {
+  session(on)
+  const { step } = activity(on)
+  const summary: SessionMessage[] = [{ role: 'user', text: 'summary', toolUses: [] }]
+  on('session.compact', (_, e) => (e.instructions === 'refuse' ? { skip: 'no' } : { messages: summary }))
+  const compact = (input: object) => $.session.compact({ messages: summary, ...input } as never)
+  await $.command.run(run('preset minimal'))
+  await $.command.run(run('+compactions'))
+  expect(await row($)).toContain('0 compactions')
+  await compact({ trigger: 'manual' } as never)
+  expect(await row($)).toMatch(/ 1 compaction$/)
+  await compact({ trigger: 'auto' } as never)
+  await compact({ trigger: 'precompute' } as never)
+  await compact({ trigger: 'manual', instructions: 'refuse' } as never)
+  await compact({ trigger: 'auto', agentId: 'a1' } as never)
+  expect(await row($)).toContain('2 compactions')
+  await step($, [])
+  await $.session.end({ reason: 'clear', sessionId: 's1', resume: { id: 's1' } } as never)
+  expect(await row($)).toContain('0 compactions')
+})
+
+// The color the row draws `shown` in: the innermost Text showing it.
+async function colorOf($: Engine, shown: string): Promise<unknown> {
+  const ui = await $.ui.mount(STATUS_LINE)
+  const found = await ui.findAll({ type: 'Text', text: shown })
+  await ui.keepsBeneath()
+  await ui.unmount()
+
+  return found.map(one => one.props.color).filter(Boolean).pop()
+}
+
+// A git working copy on `branch`, with `status` the lines after the branch line.
+function gitRepo(on: On, head: string, status: string[]): void {
+  on('command.register', () => ({ value: { command: 'usage-line' } }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.root', () => ({ value: '/repo' }))
+  on('process.run', () => ({
+    value: { exitCode: 0, stdout: [head, ...status, ''].join('\n'), stderr: '', isStdoutTruncated: false, isStderrTruncated: false },
+  }))
+}
+
+test('git shows commits behind and conflicted files, and main in the warn color', async ($, on) => {
+  session(on)
+  gitRepo(on, '## main...origin/main [ahead 2, behind 3]', ['UU a.ts', 'AA b.ts', ' M c.ts', '?? d.ts'])
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.command.run(run('preset minimal'))
+  await $.command.run(run('order branch changes unpushed behind conflicts'))
+  await $.command.run(run('+branch +changes +unpushed +behind +conflicts'))
+  expect(await row($)).toBe('main · ±4 · ↑2 · ↓3 · 2 conflicts · Context ▰▰▰▱▱▱▱▱ 42% used · 5h ▰▰▰▰▱▱▱▱ 49% used · weekly ▰▰▰▰▰▱▱▱ 62% used')
+  expect(await colorOf($, 'main')).toBe('yellow')
+  expect(await colorOf($, '2 conflicts')).toBe('red')
+})
+
+test('a feature branch is drawn in the git color, and no conflicts draw nothing', async ($, on) => {
+  session(on)
+  gitRepo(on, '## feat/x...origin/feat/x', [' M c.ts'])
+  await $.session.start({ cwd: '/repo', surface: 'terminal', isInteractive: true })
+  await $.command.run(run('preset minimal'))
+  await $.command.run(run('order branch behind conflicts'))
+  await $.command.run(run('+branch +behind +conflicts'))
+  expect((await row($)).startsWith('feat/x · ↓0 · Context')).toBe(true)
+  expect(await colorOf($, 'feat/x')).toBe('#a3be8c')
+})
+
 const keeps = async ($: Engine, text: string | null): Promise<boolean> => {
   const ui = await $.ui.mount({ ...STATUS_LINE, props: { ...STATUS_LINE.props, text } })
   const kept = await ui.keepsBeneath()
@@ -551,10 +679,10 @@ test('the checklist pages by the rows its head wraps to', async ($, on) => {
     await ui.unmount()
     return found?.text
   }
-  // 25 one-row items under a 5-row head at 200 columns: 14 rows a page. At
+  // 30 one-row items under a 5-row head at 200 columns: 14 rows a page. At
   // 60 the head wraps to 11 rows, leaving 8, and most items wrap to 2.
-  expect(await page(200)).toBe('page 1/2')
-  expect(await page(60)).toBe('page 1/5')
+  expect(await page(200)).toBe('page 1/3')
+  expect(await page(60)).toBe('page 1/6')
 })
 
 test('the activity items are off by default', async ($, on) => {

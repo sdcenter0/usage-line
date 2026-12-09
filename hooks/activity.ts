@@ -2,13 +2,13 @@ import type { TurnStepResult } from 'claude-code'
 
 // What the main loop is doing this conversation: the tool calls its steps ask
 // for, the task list its task tools leave, the last answered step's tokens and
-// the effort its requests carry. Tools come from each step's response, so
+// output speed, the effort its requests carry and how often it was compacted. Tools come from each step's response, so
 // nothing hooks a tool call.
 //
 // The hooks forward the main loop's events (subagents' are theirs to skip),
 // in the engine's order: stepStarted and stepAnswered for each step,
-// turnStarted for a new prompt, turnEnded when it is answered, and clear when
-// the conversation ends. A task TaskCreate made gets its id from the call's
+// turnStarted for a new prompt, turnEnded when it is answered, compacted for
+// each compaction, and clear when the conversation ends. A task TaskCreate made gets its id from the call's
 // result: after stepStarted or turnEnded, while `needsTaskIds()`, the hook
 // reads the last messages and hands them to `taskIdsRead`. The row reads
 // `snapshot()`. Nothing here reads the session itself.
@@ -17,8 +17,9 @@ export type ToolRun = { name: string; target: string }
 // A task: `id` is the task tools' own, absent on a `TodoWrite` list's.
 // `isNew` marks one `TaskCreate` asked for whose result is not read yet.
 export type Task = { id?: string; content: string; active?: string; status: string; isNew?: boolean }
-// The tokens of the last answered step: in, out, cache reads and writes.
-export type Step = { input: number; output: number; cacheRead: number; cacheWrite: number }
+// The tokens of the last answered step: in, out, cache reads and writes; and
+// its output speed in tokens a second, when it streamed long enough to tell.
+export type Step = { input: number; output: number; cacheRead: number; cacheWrite: number; speed?: number }
 export type Snapshot = {
   // The last step's calls, still running, and how many of each finished.
   running: readonly ToolRun[]
@@ -26,14 +27,19 @@ export type Snapshot = {
   tasks: readonly Task[]
   lastStep?: Step
   effort?: string
+  compactions: number
 }
 export type Activity = {
   // A step starts: it carries the results of the last one's calls, and the
   // effort it is sent with. True when what the row shows changed.
   stepStarted: (effort: unknown) => boolean
-  stepAnswered: (result: TurnStepResult) => boolean
+  // The step's response, and how long it streamed: from its first piece to
+  // its end, so the wait before the reply starts is left out.
+  stepAnswered: (result: TurnStepResult, streamedMs?: number) => boolean
   turnStarted: () => void
   turnEnded: () => boolean
+  // The conversation was compacted (not ahead of time, not refused).
+  compacted: () => void
   // Whether tasks the last step created wait for their ids.
   needsTaskIds: () => boolean
   // The ids, from the last messages (`$.session.messages({ as: 'api' })`).
@@ -57,6 +63,9 @@ export const oneLine = (value: string, max: number): string => {
   return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
 }
 
+// Shorter than this, a step's speed is mostly the network's: none is given.
+const MIN_STREAM_MS = 500
+
 export function createActivity(): Activity {
   let running: ToolRun[] = []
   const finished = new Map<string, number>()
@@ -65,6 +74,7 @@ export function createActivity(): Activity {
   let isCreating = false
   let lastStep: Step | undefined
   let effort: string | undefined
+  let compactions = 0
 
   // The last step's calls are done once the next step starts or the turn ends.
   const finishStep = (): boolean => {
@@ -83,7 +93,7 @@ export function createActivity(): Activity {
 
       return finishStep() || isNewEffort
     },
-    stepAnswered(result) {
+    stepAnswered(result, streamedMs) {
       let isChanged = false
       if (result.toolUses.length > 0) {
         running = result.toolUses.map(use => toolRun(use.name, use.input))
@@ -98,6 +108,10 @@ export function createActivity(): Activity {
           output: used.output_tokens,
           cacheRead: used.cache_read_input_tokens ?? 0,
           cacheWrite: used.cache_creation_input_tokens ?? 0,
+          // None for a reply cut off before its count (it reports no output).
+          speed: streamedMs !== undefined && streamedMs >= MIN_STREAM_MS && used.output_tokens > 0
+            ? used.output_tokens / (streamedMs / 1000)
+            : undefined,
         }
         isChanged = true
       }
@@ -109,6 +123,9 @@ export function createActivity(): Activity {
       finished.clear()
     },
     turnEnded: () => finishStep(),
+    compacted() {
+      compactions++
+    },
     needsTaskIds: () => isCreating,
     taskIdsRead(messages) {
       tasks = withTaskIds(messages, tasks)
@@ -120,8 +137,9 @@ export function createActivity(): Activity {
       tasks = []
       isCreating = false
       lastStep = undefined
+      compactions = 0
     },
-    snapshot: () => ({ running, finished, tasks, lastStep, effort }),
+    snapshot: () => ({ running, finished, tasks, lastStep, effort, compactions }),
   }
 }
 
