@@ -7,12 +7,13 @@ import type { EngineInterface, Register, SessionRateLimit } from 'claude-code'
 // survives updates of the mod.
 
 const LINE_REFRESH_MS = 60_000
+const HOUR_MS = 3_600_000
 
 // Every item the row can show, in drawing order, with its default.
 const ITEMS = {
   sandbox: { isOn: false, about: 'sandbox or host name' },
-  model: { isOn: true, about: 'model name' },
-  effort: { isOn: true, about: 'effort level' },
+  model: { isOn: true, about: 'model name, e.g. Opus 5.5' },
+  effort: { isOn: true, about: 'effort level, e.g. ◑ high' },
   project: { isOn: false, about: 'project folder name' },
   branch: { isOn: false, about: 'git branch' },
   changes: { isOn: false, about: 'uncommitted files, e.g. ±7 (git repos only)' },
@@ -72,6 +73,9 @@ const NUMBERS = ['used', 'left', 'plain', 'off'] as const
 const RESETS = ['item', 'inline', 'window'] as const
 const CONTEXTS = ['split', 'compact', 'window'] as const
 const GLYPHS = ['unicode', 'ascii'] as const
+const MODELS = ['name', 'id'] as const
+const EFFORTS = ['full', 'symbol', 'text'] as const
+const PACES = ['mark', 'color', 'off'] as const
 const WIDTHS = [6, 8, 10, 12, 16, 20] as const
 
 // Named separators; any other text is drawn with a space either side.
@@ -120,6 +124,10 @@ type Look = {
   reset: (typeof RESETS)[number]
   context: (typeof CONTEXTS)[number]
   glyphs: (typeof GLYPHS)[number]
+  model: (typeof MODELS)[number]
+  effort: (typeof EFFORTS)[number]
+  badge: boolean
+  pace: (typeof PACES)[number]
   colors: boolean
   warn: number
   alert: number
@@ -136,6 +144,10 @@ const baseLook = (): Look => ({
   reset: 'item',
   context: 'split',
   glyphs: 'unicode',
+  model: 'name',
+  effort: 'full',
+  badge: true,
+  pace: 'mark',
   colors: true,
   warn: 70,
   alert: 90,
@@ -181,7 +193,10 @@ const THEMES: Record<string, { about: string; settings: Settings }> = {
     },
   },
   smooth: { about: 'bars filled in eighths of a cell, on a dim track', settings: { bar: 'smooth', width: '10', reset: 'inline' } },
-  bare: { about: 'numbers only, no bars, grey labels', settings: { bar: 'none', sep: 'space', labels: 'dim', numbers: 'plain', reset: 'inline' } },
+  bare: {
+    about: 'numbers only, no bars, grey labels',
+    settings: { bar: 'none', sep: 'space', labels: 'dim', numbers: 'plain', reset: 'inline', effort: 'text', badge: 'off' },
+  },
   mono: { about: 'no color, for any terminal theme', settings: { colors: 'off' } },
   ascii: { about: 'plain ASCII only, for limited fonts', settings: { bar: 'ascii', width: '10', sep: 'pipe', glyphs: 'ascii' } },
   light: {
@@ -242,6 +257,10 @@ const SETTING_HELP = [
   `reset=${RESETS.join('|')}`,
   `context=${CONTEXTS.join('|')}`,
   `glyphs=${GLYPHS.join('|')}`,
+  `model=${MODELS.join('|')}`,
+  `effort=${EFFORTS.join('|')}`,
+  'badge=on|off',
+  `pace=${PACES.join('|')}`,
   'colors=on|off',
   'warn=0-100',
   'alert=0-100',
@@ -299,9 +318,28 @@ function applySetting(look: Look, key: string, value: string): string | undefine
       look.glyphs = glyphs
       return undefined
     }
+    case 'model': {
+      const model = oneOf(MODELS, value)
+      if (!model) return `model takes ${MODELS.join(', ')}`
+      look.model = model
+      return undefined
+    }
+    case 'effort': {
+      const effort = oneOf(EFFORTS, value)
+      if (!effort) return `effort takes ${EFFORTS.join(', ')}`
+      look.effort = effort
+      return undefined
+    }
+    case 'pace': {
+      const pace = oneOf(PACES, value)
+      if (!pace) return `pace takes ${PACES.join(', ')}`
+      look.pace = pace
+      return undefined
+    }
     case 'colors':
-      if (!(value in SWITCHES)) return 'colors takes on or off'
-      look.colors = SWITCHES[value] as boolean
+    case 'badge':
+      if (!(value in SWITCHES)) return `${key} takes on or off`
+      look[key] = SWITCHES[value] as boolean
       return undefined
     case 'warn':
     case 'alert':
@@ -365,6 +403,45 @@ const timeLeft = (resetsAt: string, now: number, spaced = false): string => {
 
 const findLimit = (limits: readonly SessionRateLimit[], kind: string) =>
   limits.find(one => one.kind === kind)
+
+// A model id as a name: `claude-opus-5-5[1m]` is `Opus 5.5`, and a dated id
+// drops the date. An alias or any other id is drawn as given.
+const modelName = (id: string): string => {
+  const found = /^claude-([a-z]+)((?:-\d{1,2})*)(?:-\d{8})?$/i.exec(id.replace(/\[.*\]$/, ''))
+  const family = found?.[1]
+  if (!family) return id
+  const version = found[2] ? ` ${found[2].slice(1).replace(/-/g, '.')}` : ''
+
+  return `${family[0]?.toUpperCase()}${family.slice(1)}${version}`
+}
+
+// A circle that fills with the effort level.
+const EFFORT_MARKS: Record<string, string> = { low: '○', medium: '◔', high: '◑', xhigh: '◕', max: '●' }
+
+// The effort by `effort=`: `◑ high`, `◑` or `high`. A level with no mark, or
+// ASCII glyphs, is drawn as text.
+const effortText = (level: string, look: Look): string => {
+  const mark = look.glyphs === 'ascii' ? undefined : EFFORT_MARKS[level]
+  if (!mark || look.effort === 'text') return level
+
+  return look.effort === 'symbol' ? mark : `${mark} ${level}`
+}
+
+// Below this much use a straight-line projection is noise: 3% in the first
+// minutes would read as far over the limit.
+const PACE_MIN_PERCENT = 10
+
+// Where a window ends up at the rate used so far, in percent of the limit:
+// `percent` used with `resetsAt` still to come in a window `windowMs` long.
+// Undefined when there is no rate yet: too little used, no reset time, a
+// reset already past, or none of the window gone.
+const projectedUse = (percent: number, resetsAt: string | undefined, windowMs: number, now: number): number | undefined => {
+  if (!resetsAt || percent < PACE_MIN_PERCENT) return undefined
+  const left = Date.parse(resetsAt) - now
+  if (!Number.isFinite(left) || left <= 0 || left >= windowMs) return undefined
+
+  return percent / ((windowMs - left) / windowMs)
+}
 
 type Config = { shown: Shown; order: Item[]; theme: string; look: Settings }
 
@@ -542,7 +619,8 @@ const settingsListing = (config: Config): string => {
   const look = resolveLook(config.theme, config.look)
   const now: Record<string, string> = {
     bar: look.bar, width: String(look.width), sep: look.sep, labels: look.labels, numbers: look.numbers,
-    reset: look.reset, context: look.context, glyphs: look.glyphs, colors: look.colors ? 'on' : 'off', warn: String(look.warn), alert: String(look.alert),
+    reset: look.reset, context: look.context, glyphs: look.glyphs, model: look.model, effort: look.effort, badge: look.badge ? 'on' : 'off',
+    pace: look.pace, colors: look.colors ? 'on' : 'off', warn: String(look.warn), alert: String(look.alert),
   }
 
   return [
@@ -888,11 +966,22 @@ export const register: Register = on => {
     }
 
     // A bar item: label, bar, number and, by `reset=`, the time to reset.
+    // How a projection to the window's end colors a bar: the alert color when
+    // it runs out before the reset, the warn color when it ends at alert= or
+    // over. Undefined when the pace gives no cause for either.
+    const paceColor = (projected: number | undefined): ColorKey | undefined =>
+      projected === undefined || look.pace === 'off' ? undefined
+        : projected > 100 ? 'alert' : projected >= look.alert ? 'warn' : undefined
+
     const gauge = (
       item: LabelItem, key: ColorKey, percent: number, resetsAt: string | undefined, windowName: string | undefined,
-      bar?: { percent: number; marker: number },
+      bar?: { percent: number; marker: number }, projected?: number,
     ) => {
-      const color = tone(percent, key)
+      // The more severe of the level used and the pace.
+      const level = percent >= look.alert ? 'alert' : percent >= look.warn ? 'warn' : undefined
+      const pace = paceColor(projected)
+      const severity = level === 'alert' || pace === 'alert' ? 'alert' : level ?? pace
+      const color = severity ? hue(severity) : hue(key)
       const pieces: JSX.Element[] = []
       const label = look.labelText[item]
       if (look.labels !== 'off' && label) {
@@ -907,7 +996,11 @@ export const register: Register = on => {
       const number = look.numbers === 'used' ? `${pct(percent)} used`
         : look.numbers === 'left' ? `${pct(100 - percent)} left`
         : look.numbers === 'plain' ? pct(percent) : ''
-      if (number) pieces.push(<Text color={color} bold={!look.colors && percent >= look.alert}>{number}</Text>)
+      if (number) pieces.push(<Text color={color} bold={!look.colors && severity === 'alert'}>{number}</Text>)
+      // The projection itself, so the color has a reason and shows without color.
+      if (pace && look.pace === 'mark' && projected !== undefined && percent < 100) {
+        pieces.push(<Text color={color}>{ascii ? '->' : '→'}{pct(Math.min(projected, 999))}</Text>)
+      }
       // Spend has no separate reset item, so its countdown always rides along.
       const inline = look.reset !== 'item' || windowName === undefined
       if (resetsAt && inline) {
@@ -926,10 +1019,21 @@ export const register: Register = on => {
       const sandbox = (await $.env.get('SANDBOX_VM_ID')) ?? (await $.env.get('HOSTNAME'))
       if (sandbox) add('sandbox', colored('sandbox', sandbox))
     }
-    if (shown.model) add('model', colored('model', await $.session.model()))
+    // Model and effort are kept as text too: with badge=on they join into
+    // one `[Opus 5.5 ◑ high]` item when they sit next to each other.
+    let model: string | undefined
+    let effort: string | undefined
+    if (shown.model) {
+      const id = await $.session.model()
+      model = look.model === 'id' ? id : modelName(id)
+      add('model', colored('model', look.badge ? `[${model}]` : model))
+    }
     if (shown.effort) {
-      const effort = lastEffort ?? (await settingsEffort($))
-      if (effort) add('effort', colored('model', effort))
+      const level = lastEffort ?? (await settingsEffort($))
+      if (level) {
+        effort = effortText(level, look)
+        add('effort', colored('model', effort))
+      }
     }
     if (shown.project) {
       const root = await $.session.root()
@@ -972,13 +1076,16 @@ export const register: Register = on => {
     }
 
     const windows = [
-      { item: '5h', kind: 'five_hour', span: '5h', reset: '5h-reset' },
-      { item: 'weekly', kind: 'seven_day', span: '7d', reset: 'weekly-reset' },
+      { item: '5h', kind: 'five_hour', span: '5h', reset: '5h-reset', ms: 5 * HOUR_MS },
+      { item: 'weekly', kind: 'seven_day', span: '7d', reset: 'weekly-reset', ms: 7 * 24 * HOUR_MS },
     ] as const
     for (const one of windows) {
       const limit = findLimit(usage.rateLimits, one.kind)
       if (!limit) continue
-      if (shown[one.item]) add(one.item, gauge(one.item, one.item, limit.percentUsed, limit.resetsAt, one.span))
+      if (shown[one.item]) {
+        const projected = projectedUse(limit.percentUsed, limit.resetsAt, one.ms, now)
+        add(one.item, gauge(one.item, one.item, limit.percentUsed, limit.resetsAt, one.span, undefined, projected))
+      }
       // The reset countdown is an item of its own, placed wherever it is put,
       // unless the look draws it inside the bar item.
       if (shown[one.reset] && limit.resetsAt && look.reset === 'item') {
@@ -1002,9 +1109,14 @@ export const register: Register = on => {
     if (shown.cost && usage.cost) add('cost', colored('stats', `$${usage.cost.usd.toFixed(2)}`))
     if (shown.version) add('version', <Text {...mutedProps}>v{(await $.session.version()).version}</Text>)
 
-    const parts = order
-      .map(name => segments.get(name))
-      .filter((part): part is JSX.Element => part !== undefined)
+    const drawn = order.filter(name => segments.has(name))
+    // The badge: an effort drawn right after the model joins it.
+    const at = drawn.indexOf('model')
+    if (look.badge && model !== undefined && effort !== undefined && at >= 0 && drawn[at + 1] === 'effort') {
+      segments.set('model', colored('model', `[${model} ${effort}]`))
+      drawn.splice(at + 1, 1)
+    }
+    const parts = drawn.map(name => segments.get(name) as JSX.Element)
     if (parts.length === 0) return e.props.text ? next(e) : <Box />
 
     const between = separator(look)
