@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3 (2026-12-09)
+
+- Each setting is defined once, and `/usage-line set`, its help, the checklist keys and the saved look all read that one definition. `/usage-line set` now lists the settings in the checklist's order.
+
 ## 0.5.2 (2026-12-09)
 
 - `/clear` and a resume end the old conversation's tools and todos lines and its `last-turn` and `cache` figures; the effort stays.

@@ -255,110 +255,118 @@ const THEMES: Record<string, { about: string; settings: Settings }> = {
 }
 const THEME_NAMES = Object.keys(THEMES)
 
-const oneOf = <T extends string>(list: readonly T[], value: string): T | undefined =>
-  list.find(one => one === value)
-
 const SWITCHES: Record<string, boolean> = { on: true, off: false, true: true, false: false, yes: true, no: false }
+
+// The next value after `current` in `list`, wrapping round.
+const after = <T,>(list: readonly T[], current: T): T =>
+  list[(list.indexOf(current) + 1) % list.length] as T
+
+// One setting of the look: the values `/usage-line set` lists for it, how a
+// value is set (the reason it is refused, or undefined), the value the look
+// has now, and, for one with a checklist key, its hotkey, the checklist row
+// and the value the key steps to.
+type Setting = {
+  help: string
+  set: (look: Look, value: string) => string | undefined
+  now: (look: Look) => string
+  key?: { hotkey: string; row: 'Look' | 'Model'; next: (look: Look) => string }
+}
+type Key = { hotkey: string; row: 'Look' | 'Model' }
+
+// The look's fields that hold one of a list of words, and those on or off.
+type ChoiceField = { [K in keyof Look]: Look[K] extends string ? K : never }[keyof Look]
+type SwitchField = { [K in keyof Look]: Look[K] extends boolean ? K : never }[keyof Look]
+
+const choice = <K extends ChoiceField>(field: K, values: readonly Look[K][], key?: Key): Setting => ({
+  help: values.join('|'),
+  set: (look, value) => {
+    const one = values.find(each => each === value)
+    if (one === undefined) return `takes ${values.join(', ')}`
+    look[field] = one
+    return undefined
+  },
+  now: look => look[field],
+  key: key && { ...key, next: look => after(values, look[field]) },
+})
+
+const onOff = (field: SwitchField, key?: Key): Setting => ({
+  help: 'on|off',
+  set: (look, value) => {
+    if (!(value in SWITCHES)) return 'takes on or off'
+    look[field] = SWITCHES[value] as boolean
+    return undefined
+  },
+  now: look => (look[field] ? 'on' : 'off'),
+  key: key && { ...key, next: look => (look[field] ? 'off' : 'on') },
+})
+
+const percent = (field: 'warn' | 'alert'): Setting => ({
+  help: '0-100',
+  set: (look, value) => {
+    const number = Number(value)
+    if (value.trim() === '' || !Number.isFinite(number) || number < 0 || number > 100) return 'takes a number from 0 to 100'
+    look[field] = number
+    return undefined
+  },
+  now: look => String(look[field]),
+})
+
+// Every setting, in the order `/usage-line set` lists them and the checklist
+// draws their keys. `color.<name>` and `label.<item>` are families of their
+// own, in `applySetting`.
+const SETTINGS: Record<string, Setting> = {
+  bar: choice('bar', BARS, { hotkey: 'b', row: 'Look' }),
+  width: {
+    help: '1-40',
+    set: (look, value) => {
+      const width = Number(value)
+      if (!Number.isInteger(width) || width < 1 || width > 40) return 'takes a whole number from 1 to 40'
+      look.width = width
+      return undefined
+    },
+    now: look => String(look.width),
+    key: { hotkey: 'w', row: 'Look', next: look => String(after(WIDTHS, WIDTHS.find(one => one >= look.width) ?? 20)) },
+  },
+  sep: {
+    help: `${SEPARATOR_NAMES.join('|')}|<text>`,
+    set: (look, value) => {
+      if (value === '' || value.length > 8) return 'takes a name or up to 8 characters'
+      look.sep = value
+      return undefined
+    },
+    now: look => look.sep,
+    key: { hotkey: 's', row: 'Look', next: look => after(SEPARATOR_NAMES, SEPARATOR_NAMES.includes(look.sep) ? look.sep : 'space') },
+  },
+  numbers: choice('numbers', NUMBERS, { hotkey: 'u', row: 'Look' }),
+  reset: choice('reset', RESETS, { hotkey: 'c', row: 'Look' }),
+  labels: choice('labels', LABELS, { hotkey: 'l', row: 'Look' }),
+  colors: onOff('colors', { hotkey: 'o', row: 'Look' }),
+  model: choice('model', MODELS, { hotkey: 'm', row: 'Model' }),
+  effort: choice('effort', EFFORTS, { hotkey: 'e', row: 'Model' }),
+  badge: onOff('badge', { hotkey: 'g', row: 'Model' }),
+  pace: choice('pace', PACES, { hotkey: 'a', row: 'Model' }),
+  context: choice('context', CONTEXTS),
+  glyphs: choice('glyphs', GLYPHS),
+  warn: percent('warn'),
+  alert: percent('alert'),
+}
+
+// The setting named `key`, if there is one (`constructor` is not).
+const settingOf = (key: string): Setting | undefined => (Object.hasOwn(SETTINGS, key) ? SETTINGS[key] : undefined)
 
 // The settings `/usage-line set` takes, for its help text.
 const SETTING_HELP = [
-  `bar=${BARS.join('|')}`,
-  `width=1-40`,
-  `sep=${SEPARATOR_NAMES.join('|')}|<text>`,
-  `labels=${LABELS.join('|')}`,
-  `numbers=${NUMBERS.join('|')}`,
-  `reset=${RESETS.join('|')}`,
-  `context=${CONTEXTS.join('|')}`,
-  `glyphs=${GLYPHS.join('|')}`,
-  `model=${MODELS.join('|')}`,
-  `effort=${EFFORTS.join('|')}`,
-  'badge=on|off',
-  `pace=${PACES.join('|')}`,
-  'colors=on|off',
-  'warn=0-100',
-  'alert=0-100',
+  ...Object.entries(SETTINGS).map(([key, setting]) => `${key}=${setting.help}`),
   `color.<${Object.keys(COLOR_KEYS).join('|')}>=#hex|name`,
   `label.<${Object.keys(LABEL_ITEMS).join('|')}>=<text> (_ for a space)`,
 ]
 
 // Sets one setting on `look`; the reason it is refused, or undefined.
 function applySetting(look: Look, key: string, value: string): string | undefined {
-  const percent = Number(value)
-  switch (key) {
-    case 'bar': {
-      const bar = oneOf(BARS, value)
-      if (!bar) return `bar takes ${BARS.join(', ')}`
-      look.bar = bar
-      return undefined
-    }
-    case 'width': {
-      const width = Number(value)
-      if (!Number.isInteger(width) || width < 1 || width > 40) return 'width takes a whole number from 1 to 40'
-      look.width = width
-      return undefined
-    }
-    case 'sep':
-      if (value === '' || value.length > 8) return 'sep takes a name or up to 8 characters'
-      look.sep = value
-      return undefined
-    case 'labels': {
-      const labels = oneOf(LABELS, value)
-      if (!labels) return `labels takes ${LABELS.join(', ')}`
-      look.labels = labels
-      return undefined
-    }
-    case 'numbers': {
-      const numbers = oneOf(NUMBERS, value)
-      if (!numbers) return `numbers takes ${NUMBERS.join(', ')}`
-      look.numbers = numbers
-      return undefined
-    }
-    case 'context': {
-      const context = oneOf(CONTEXTS, value)
-      if (!context) return `context takes ${CONTEXTS.join(', ')}`
-      look.context = context
-      return undefined
-    }
-    case 'reset': {
-      const reset = oneOf(RESETS, value)
-      if (!reset) return `reset takes ${RESETS.join(', ')}`
-      look.reset = reset
-      return undefined
-    }
-    case 'glyphs': {
-      const glyphs = oneOf(GLYPHS, value)
-      if (!glyphs) return `glyphs takes ${GLYPHS.join(', ')}`
-      look.glyphs = glyphs
-      return undefined
-    }
-    case 'model': {
-      const model = oneOf(MODELS, value)
-      if (!model) return `model takes ${MODELS.join(', ')}`
-      look.model = model
-      return undefined
-    }
-    case 'effort': {
-      const effort = oneOf(EFFORTS, value)
-      if (!effort) return `effort takes ${EFFORTS.join(', ')}`
-      look.effort = effort
-      return undefined
-    }
-    case 'pace': {
-      const pace = oneOf(PACES, value)
-      if (!pace) return `pace takes ${PACES.join(', ')}`
-      look.pace = pace
-      return undefined
-    }
-    case 'colors':
-    case 'badge':
-      if (!(value in SWITCHES)) return `${key} takes on or off`
-      look[key] = SWITCHES[value] as boolean
-      return undefined
-    case 'warn':
-    case 'alert':
-      if (!Number.isFinite(percent) || percent < 0 || percent > 100) return `${key} takes a number from 0 to 100`
-      look[key] = percent
-      return undefined
+  const setting = settingOf(key)
+  if (setting) {
+    const reason = setting.set(look, value)
+    return reason && `${key} ${reason}`
   }
   if (key.startsWith('color.')) {
     const name = key.slice(6)
@@ -389,10 +397,6 @@ function resolveLook(theme: string, settings: Settings): Look {
 }
 
 const separator = (look: Look): string => SEPARATORS[look.sep] ?? ` ${look.sep} `
-
-// The next value after `current` in `list`, wrapping round.
-const after = <T,>(list: readonly T[], current: T): T =>
-  list[(list.indexOf(current) + 1) % list.length] as T
 
 // Eighths of a cell, for smooth bars.
 const EIGHTHS = ['', '▏', '▎', '▍', '▌', '▋', '▊', '▉']
@@ -606,25 +610,15 @@ const resetConfig = (config: Config): Config =>
 
 // One step of a checklist key on the look: the next theme (which clears the
 // person's settings), or the next value of one setting.
-type LookKey = 'theme' | 'bar' | 'sep' | 'width' | 'reset' | 'numbers' | 'labels' | 'colors' | 'model' | 'effort' | 'badge' | 'pace'
-
-async function cycleLook($: EngineInterface, what: LookKey): Promise<void> {
+async function cycleLook($: EngineInterface, what: string): Promise<void> {
   const config = await loadConfig($)
   const look = resolveLook(config.theme, config.look)
+  const next = settingOf(what)?.key?.next
   if (what === 'theme') {
     config.theme = after(THEME_NAMES, config.theme)
     config.look = {}
-  } else if (what === 'bar') config.look.bar = after(BARS, look.bar)
-  else if (what === 'sep') config.look.sep = after(SEPARATOR_NAMES, SEPARATOR_NAMES.includes(look.sep) ? look.sep : 'space')
-  else if (what === 'width') config.look.width = String(after(WIDTHS, WIDTHS.find(one => one >= look.width) ?? 20))
-  else if (what === 'reset') config.look.reset = after(RESETS, look.reset)
-  else if (what === 'numbers') config.look.numbers = after(NUMBERS, look.numbers)
-  else if (what === 'labels') config.look.labels = after(LABELS, look.labels)
-  else if (what === 'model') config.look.model = after(MODELS, look.model)
-  else if (what === 'effort') config.look.effort = after(EFFORTS, look.effort)
-  else if (what === 'pace') config.look.pace = after(PACES, look.pace)
-  else if (what === 'badge') config.look.badge = look.badge ? 'off' : 'on'
-  else config.look.colors = look.colors ? 'off' : 'on'
+  } else if (next) config.look[what] = next(look)
+  else return
   await saveConfig($, config)
 }
 
@@ -675,11 +669,7 @@ const themeListing = (config: Config): string =>
 
 const settingsListing = (config: Config): string => {
   const look = resolveLook(config.theme, config.look)
-  const now: Record<string, string> = {
-    bar: look.bar, width: String(look.width), sep: look.sep, labels: look.labels, numbers: look.numbers,
-    reset: look.reset, context: look.context, glyphs: look.glyphs, model: look.model, effort: look.effort, badge: look.badge ? 'on' : 'off',
-    pace: look.pace, colors: look.colors ? 'on' : 'off', warn: String(look.warn), alert: String(look.alert),
-  }
+  const now = Object.fromEntries(Object.entries(SETTINGS).map(([key, setting]) => [key, setting.now(look)]))
 
   return [
     `Settings, over the theme ${config.theme}. /usage-line set key=value ... sets them; key= (empty) goes back to the theme's value.`,
@@ -905,22 +895,11 @@ export const register: Register = on => {
     const look = resolveLook(config.theme, config.look)
     const width = Math.max(...ITEM_NAMES.map(name => name.length)) + 2
     const itemLabel = (name: Item) => `${shown[name] ? '[x]' : '[ ]'} ${name.padEnd(width)}${ITEMS[name].about}`
-    const lookKeys = [
-      { what: 'theme', hotkey: 't', label: `theme ${config.theme}` },
-      { what: 'bar', hotkey: 'b', label: `bar ${look.bar}` },
-      { what: 'width', hotkey: 'w', label: `width ${look.width}` },
-      { what: 'sep', hotkey: 's', label: `sep ${look.sep}` },
-      { what: 'numbers', hotkey: 'u', label: `numbers ${look.numbers}` },
-      { what: 'reset', hotkey: 'c', label: `reset ${look.reset}` },
-      { what: 'labels', hotkey: 'l', label: `labels ${look.labels}` },
-      { what: 'colors', hotkey: 'o', label: `colors ${look.colors ? 'on' : 'off'}` },
-    ] as const
-    const itemKeys = [
-      { what: 'model', hotkey: 'm', label: `model ${look.model}` },
-      { what: 'effort', hotkey: 'e', label: `effort ${look.effort}` },
-      { what: 'badge', hotkey: 'g', label: `badge ${look.badge ? 'on' : 'off'}` },
-      { what: 'pace', hotkey: 'a', label: `pace ${look.pace}` },
-    ] as const
+    // A key per setting the table gives one, on its row; the theme leads Look.
+    const keysOf = (row: 'Look' | 'Model') => Object.entries(SETTINGS).flatMap(([what, setting]) =>
+      setting.key?.row === row ? [{ what, hotkey: setting.key.hotkey, label: `${what} ${setting.now(look)}` }] : [])
+    const lookKeys = [{ what: 'theme', hotkey: 't', label: `theme ${config.theme}` }, ...keysOf('Look')]
+    const itemKeys = keysOf('Model')
     const hint = 'ctrl+x tab focus first · ↑↓ select · enter toggle · ctrl+↑↓ move the selected item'
     // A band taller than its room scrolls, and then the arrows scroll it
     // instead of moving the selection. So the list is cut into pages that
