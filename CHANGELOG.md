@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0 (2026-12-09)
+
+- The model shows as a name (`Opus 5.5`), and with the effort as one badge: `[Opus 5.5 ◑ high]`. The effort's circle fills with the level, from `○ low` to `● max`.
+- New settings `model=name|id`, `effort=full|symbol|text` and `badge=on|off`. The `bare` theme draws no brackets and effort as text; `glyphs=ascii` draws effort as text.
+- Usage pace: a 5-hour or weekly window used faster than it resets turns the warn or alert color early, with the projected use at the reset (`70% used →175%`). New setting `pace=mark|color|off`.
+
 ## 0.3.0 (2026-12-08)
 
 - The context bar shows the auto-compact point: the bar spans the whole window, `┃` marks where compaction runs, and the percentage counts up to that point.

@@ -9,6 +9,7 @@ A Claude Code mod that adds one colored row under the prompt. It shows the model
 ![The usage row under the Claude Code prompt](screenshots/default.png)
 
 - **See your limits at a glance.** Context, 5-hour and weekly bars turn yellow at 70% and red at 90%.
+- **See trouble coming.** A plan window you are using up faster than it resets turns yellow or red early, with where it is heading: `48% used →112%`.
 - **Show what you need.** 22 items, from git branch to cache hit rate, and 4 presets.
 - **Make it look your way.** 11 themes, 7 bar styles, and every color, label and separator can be changed.
 - **Configure it in place.** `/usage-line` opens a checklist above the prompt, and every change shows in the row at once.
@@ -124,7 +125,7 @@ Apply one with `/usage-line theme <name>`, or press `t` in the checklist to go t
 | `default` | a hue per item, `▰▱` bars, `·` between items |
 | `solid` | solid background bars, grey labels, `49% (1h 9m / 5h)`, `\|` between items |
 | `smooth` | bars filled in eighths of a cell, on a dim track |
-| `bare` | numbers only, no bars |
+| `bare` | numbers only, no bars, no brackets, effort as text |
 | `mono` | no color, for any terminal theme |
 | `ascii` | plain ASCII only, for limited fonts |
 | `light` | darker hues for light terminal backgrounds |
@@ -152,7 +153,11 @@ A theme is a set of settings. Change any of them on top of the theme you picked:
 | `numbers` | `used` `left` `plain` `off` | `49% used`, `51% left`, `49%`, or no number |
 | `context` | `split` `compact` `window` | how the context bar counts when auto-compaction runs before the window is full, see [Auto-compact](#auto-compact) |
 | `reset` | `item` `inline` `window` | countdowns as their own items (`↻2h13m`), inside the bar item, or as `(1h 9m / 5h)` |
-| `glyphs` | `unicode` `ascii` | `ascii` swaps `↻ ± ↑ ⏱ —` for plain characters |
+| `glyphs` | `unicode` `ascii` | `ascii` swaps `↻ ± ↑ ⏱ — →` for plain characters, and draws effort as text |
+| `model` | `name` `id` | `Opus 5.5`, or the id as Claude Code gives it (`claude-opus-5-5[1m]`) |
+| `effort` | `full` `symbol` `text` | `◑ high`, `◑`, or `high`; the circle fills from `○ low` through `◔ medium`, `◑ high`, `◕ xhigh` to `● max` |
+| `badge` | `on` `off` | `on` draws the model in brackets and joins the effort right after it: `[Opus 5.5 ◑ high]` |
+| `pace` | `mark` `color` `off` | how a plan window used faster than it resets shows, see [Usage pace](#usage-pace) |
 | `colors` | `on` `off` | `off` draws without color, and bolds a number over the alert level |
 | `warn`, `alert` | 0–100 | the percentages where a bar turns the warn and alert colors (default 70 and 90) |
 | `color.<key>` | `#rgb`, `#rrggbb` or a color name (`red`, `cyanBright`, ...) | one color of the palette, see below |
@@ -175,6 +180,16 @@ The point is the token count where compaction actually runs: the auto-compact wi
 
 `/usage-line set context=compact` draws the bar only up to that point, and `context=window` counts against the whole window as before. With auto-compaction off, every mode counts against the whole window.
 
+### Usage pace
+
+The 5-hour and weekly bars also watch how fast you use them. The usage so far is projected to the reset at the same rate, and when it would end at the `alert` level or over, the bar turns the warn color early; when it would run out before the reset, the alert color. The projection follows the number:
+
+```
+5h ▰▰▰▰▰▰▱▱ 70% used →175% · ↻3h0m
+```
+
+70% used with 3 of 5 hours left is 2 hours for 70%, so at this rate the window would reach 175% by the reset. The projection waits until 10% is used, since early on a few minutes say little about the rate. `pace=color` keeps the color and drops the projection, and `pace=off` colors the bars by the level used alone.
+
 Picking a theme clears your own settings. Each command prints the one line that gives your current look, such as `/usage-line theme solid width=14 color.5h=#ff79c6`, so you can keep it or share it.
 
 ## Items
@@ -182,8 +197,8 @@ Picking a theme clears your own settings. Each command prints the one line that 
 | Item | Shows | Default |
 | --- | --- | --- |
 | `sandbox` | sandbox or host name (`$SANDBOX_VM_ID`, else `$HOSTNAME`) | off |
-| `model` | model name | on |
-| `effort` | effort level | on |
+| `model` | model name, e.g. `Opus 5.5`; with `effort`, one `[Opus 5.5 ◑ high]` badge | on |
+| `effort` | effort level, e.g. `◑ high` | on |
 | `project` | project folder name | off |
 | `branch` | git branch | off |
 | `changes` | uncommitted files, e.g. `±7` | off |

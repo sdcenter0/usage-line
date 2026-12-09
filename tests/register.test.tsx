@@ -14,7 +14,10 @@ const STATUS_LINE = {
 // The session the row reads: 42% of the context, 49% of the 5-hour window
 // with 1h 9m left, 62% of the weekly one with 1d 17h left.
 // Returns the mod's store, to read what it saved.
-function session(on: On, store: Record<string, unknown> = {}): Map<string, unknown> {
+type Limits = { five?: { percent: number; left?: number }; model?: string }
+
+function session(on: On, store: Record<string, unknown> = {}, given: Limits = {}): Map<string, unknown> {
+  const five = given.five ?? { percent: 49, left: HOUR + 9 * 60_000 }
   const saved = new Map(Object.entries(store))
   on('store.get', (_, e) => ({ value: saved.get(e.key) }))
   on('store.set', (_, e) => {
@@ -23,14 +26,18 @@ function session(on: On, store: Record<string, unknown> = {}): Map<string, unkno
   })
   mock.clock(on, { now: NOW })
   mock.env(on, {})
-  on('session.model', () => ({ value: 'claude-opus-5-5' }))
+  on('session.model', () => ({ value: given.model ?? 'claude-opus-5-5' }))
   on('settings.read', () => ({ value: { effortLevel: 'high' } }))
   on('session.usage', () => ({
     value: {
       startedAt: NOW - HOUR,
       context: { tokens: 84_000, window: 200_000, percent: 42 },
       rateLimits: [
-        { kind: 'five_hour', percentUsed: 49, resetsAt: new Date(NOW + HOUR + 9 * 60_000).toISOString() },
+        {
+          kind: 'five_hour',
+          percentUsed: five.percent,
+          ...(five.left === undefined ? {} : { resetsAt: new Date(NOW + five.left).toISOString() }),
+        },
         { kind: 'seven_day', percentUsed: 62, resetsAt: new Date(NOW + 41 * HOUR).toISOString() },
       ],
     },
@@ -58,7 +65,7 @@ test('the default look draws ▰▱ bars and separate countdowns', async ($, on)
   session(on)
   const text = await row($)
   expect(text).toBe(
-    'claude-opus-5-5 · high · Context ▰▰▰▱▱▱▱▱ 42% used · 84k/200k tokens · 5h ▰▰▰▰▱▱▱▱ 49% used · ↻1h9m · weekly ▰▰▰▰▰▱▱▱ 62% used · ↻1d17h',
+    '[Opus 5.5 ◑ high] · Context ▰▰▰▱▱▱▱▱ 42% used · 84k/200k tokens · 5h ▰▰▰▰▱▱▱▱ 49% used · ↻1h9m · weekly ▰▰▰▰▰▱▱▱ 62% used · ↻1d17h',
   )
 })
 
@@ -68,7 +75,7 @@ test('the solid theme draws the window time inside the bar item', async ($, on) 
   const text = await row($)
   // The bars are 12 cells of background color, so they read as spaces.
   expect(text).toBe(
-    `claude-opus-5-5 | high | Context ${' '.repeat(12)} 42% | 84k/200k tokens | Usage ${' '.repeat(12)} 49% (1h 9m / 5h) | Weekly ${' '.repeat(12)} 62% (1d 17h / 7d)`,
+    `[Opus 5.5 ◑ high] | Context ${' '.repeat(12)} 42% | 84k/200k tokens | Usage ${' '.repeat(12)} 49% (1h 9m / 5h) | Weekly ${' '.repeat(12)} 62% (1d 17h / 7d)`,
   )
 })
 
@@ -170,7 +177,7 @@ test('split: the bar spans the whole window, a marker sits at the auto-compact p
   // 12% of 10 cells fills 1, the marker goes after cell 4 (400k of 1M), and
   // the number counts up to the auto-compact point: 120k of 400k is 30%.
   await $.command.run(run('set width=10'))
-  expect(await row($)).toBe('claude-opus-5-5 · Context ▰▱▱▱┃▱▱▱▱▱▱ 30% used · 120k/1M tokens (compact 400k)')
+  expect(await row($)).toBe('[Opus 5.5] · Context ▰▱▱▱┃▱▱▱▱▱▱ 30% used · 120k/1M tokens (compact 400k)')
 })
 
 test('compact: the bar runs only up to the auto-compact point', async ($, on) => {
@@ -185,4 +192,69 @@ test('window: the bar and number count against the whole window, as before', asy
   await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
   await $.command.run(run('set width=10 context=window'))
   expect((await row($)).includes('Context ▰▱▱▱▱▱▱▱▱▱ 12% used')).toBe(true)
+})
+
+test('model=id and badge=off draw the id and the effort as items of their own', async ($, on) => {
+  session(on)
+  await $.command.run(run('set model=id badge=off effort=text'))
+  expect((await row($)).startsWith('claude-opus-5-5 · high · Context')).toBe(true)
+})
+
+test('effort=symbol draws only the mark, and a 1M id loses its suffix', async ($, on) => {
+  session(on, {}, { model: 'claude-opus-5-5[1m]' })
+  await $.command.run(run('set effort=symbol'))
+  expect((await row($)).startsWith('[Opus 5.5 ◑] · Context')).toBe(true)
+})
+
+test('an alias or an unknown id is drawn as given', async ($, on) => {
+  session(on, {}, { model: 'opusplan' })
+  expect((await row($)).startsWith('[opusplan ◑ high] ·')).toBe(true)
+})
+
+test('the badge joins effort across a hidden item, not one placed before the model', async ($, on) => {
+  session(on)
+  await $.command.run(run('order model project effort'))
+  expect((await row($)).startsWith('[Opus 5.5 ◑ high] · Context')).toBe(true)
+  await $.command.run(run('order effort model'))
+  expect((await row($)).startsWith('◑ high · [Opus 5.5] · Context')).toBe(true)
+})
+
+test('the ascii theme draws effort as text', async ($, on) => {
+  session(on)
+  await $.command.run(run('theme ascii'))
+  expect((await row($)).startsWith('[Opus 5.5 high] | Context')).toBe(true)
+})
+
+// 70% of the 5-hour window with 3h left: 2h gone, so 175% by the reset.
+test('a window used faster than it lasts shows where it is heading', async ($, on) => {
+  session(on, {}, { five: { percent: 70, left: 3 * HOUR } })
+  expect((await row($)).includes('5h ▰▰▰▰▰▰▱▱ 70% used →175% · ↻3h0m')).toBe(true)
+})
+
+test('pace marks in ASCII under the ascii theme, and pace=color or off drops the mark', async ($, on) => {
+  session(on, {}, { five: { percent: 70, left: 3 * HOUR } })
+  await $.command.run(run('theme ascii'))
+  expect((await row($)).includes('5h [#######---] 70% used ->175% | reset 3h0m')).toBe(true)
+  await $.command.run(run('set pace=color'))
+  expect((await row($)).includes('70% used | reset')).toBe(true)
+  await $.command.run(run('set pace=off'))
+  expect((await row($)).includes('->')).toBe(false)
+})
+
+test('a pace ending at alert= or more is marked, below it is not', async ($, on) => {
+  // 54% with 2h left: 3h gone, 90% by the reset.
+  session(on, {}, { five: { percent: 54, left: 2 * HOUR } })
+  expect((await row($)).includes('54% used →90%')).toBe(true)
+  await $.command.run(run('set alert=95'))
+  expect((await row($)).includes('→')).toBe(false)
+})
+
+test('no pace under 10% used', async ($, on) => {
+  session(on, {}, { five: { percent: 8, left: 4.9 * HOUR } })
+  expect((await row($)).includes('→')).toBe(false)
+})
+
+test('no pace without a reset time', async ($, on) => {
+  session(on, {}, { five: { percent: 70 } })
+  expect((await row($)).includes('5h ▰▰▰▰▰▰▱▱ 70% used ·')).toBe(true)
 })
