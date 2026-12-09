@@ -108,7 +108,7 @@ Apply one with `/usage-line preset <name>`, or press `1`–`4` in the checklist.
 
 ![The minimal preset](screenshots/minimal.png)
 
-**`dev`**: git branch, uncommitted files and unpushed commits first, then the default items, with the [activity lines](#activity) under the row.
+**`dev`**: git branch, uncommitted files, unpushed and unpulled commits and conflicts first, then the default items, with the [activity lines](#activity) under the row.
 
 ![The dev preset](screenshots/dev.png)
 
@@ -155,7 +155,7 @@ A theme is a set of settings. Change any of them on top of the theme you picked:
 | `numbers` | `used` `left` `plain` `off` | `49% used`, `51% left`, `49%`, or no number |
 | `context` | `split` `compact` `window` | how the context bar counts when auto-compaction runs before the window is full, see [Auto-compact](#auto-compact) |
 | `reset` | `item` `inline` `window` | countdowns as their own items (`↻2h13m`), inside the bar item, or as `(1h 9m / 5h)` |
-| `glyphs` | `unicode` `ascii` | `ascii` swaps `↻ ± ↑ ⏱ — →` for plain characters, and draws effort as text |
+| `glyphs` | `unicode` `ascii` | `ascii` swaps `↻ ± ↑ ↓ ⏱ — →` for plain characters, and draws effort as text |
 | `model` | `name` `id` | `Opus 5.5`, or the id as Claude Code gives it (`claude-opus-5-5[1m]`) |
 | `effort` | `full` `symbol` `text` | `◑ high`, `◑`, or `high`; the circle fills from `○ low` through `◔ medium`, `◑ high`, `◕ xhigh` to `● max` |
 | `badge` | `on` `off` | `on` draws the model in brackets and joins the effort right after it: `[Opus 5.5 ◑ high]` |
@@ -165,7 +165,7 @@ A theme is a set of settings. Change any of them on top of the theme you picked:
 | `color.<key>` | `#rgb`, `#rrggbb` or a color name (`red`, `cyanBright`, ...) | one color of the palette, see below |
 | `label.<item>` | text up to 20 characters, `_` for a space | rename a bar label: `label.5h=Usage`, `label.weekly=This_week` |
 
-Palette keys for `color.<key>`: `sandbox`, `model` (model and effort), `git` (project, branch, changes, unpushed), `session` (session, duration, turns), `context`, `5h`, `weekly`, `spend`, `stats` (last-turn, cache, cost), `activity` (the tools, agents and todos lines), `label`, `muted` (tokens, countdowns, version and separators; dim when unset), `track` (the empty part of `solid` and `smooth` bars), `compact` (the auto-compact marker), `warn` and `alert`.
+Palette keys for `color.<key>`: `sandbox`, `model` (model and effort), `git` (project, branch, changes, unpushed, behind), `session` (session, duration, turns, compactions), `context`, `5h`, `weekly`, `spend`, `stats` (last-turn, cache, speed, cost), `activity` (the tools, agents and todos lines), `label`, `muted` (tokens, countdowns, version and separators; dim when unset), `track` (the empty part of `solid` and `smooth` bars), `compact` (the auto-compact marker), `warn` and `alert`.
 
 ### Auto-compact
 
@@ -202,12 +202,15 @@ Picking a theme clears your own settings. Each command prints the one line that 
 | `model` | model name, e.g. `Opus 5.5`; with `effort`, one `[Opus 5.5 ◑ high]` badge | on |
 | `effort` | effort level, e.g. `◑ high` | on |
 | `project` | project folder name | off |
-| `branch` | git branch | off |
+| `branch` | git branch, in the `warn` color on `main` or `master` | off |
 | `changes` | uncommitted files, e.g. `±7` | off |
 | `unpushed` | commits not pushed, e.g. `↑2` | off |
+| `behind` | commits to pull, e.g. `↓3` | off |
+| `conflicts` | files with merge conflicts, in the `alert` color; nothing when there are none | off |
 | `session` | short session id | off |
 | `duration` | how long the session has run | off |
 | `turns` | turns so far | off |
+| `compactions` | times the conversation was compacted (`/compact` or auto-compaction) since the mod loaded; `/clear` starts over, and a resumed session starts at 0 | off |
 | `context` | context used, with a bar | on |
 | `left` | context left, or left before auto-compaction | off |
 | `tokens` | context tokens, e.g. `192k/1M tokens`, with the auto-compact point when there is one | on |
@@ -218,6 +221,7 @@ Picking a theme clears your own settings. Each command prints the one line that 
 | `spend` | spend limit (gateways only; empty on Pro/Max) | off |
 | `last-turn` | tokens in/out of the last reply | off |
 | `cache` | prompt cache hit rate of the last request | off |
+| `speed` | output speed of the last reply, e.g. `62 tok/s`, from its first streamed token to its end; a dash for a reply too short to tell or cut off | off |
 | `cost` | session cost estimate | off |
 | `version` | Claude Code version | off |
 | `tools` | tools running and done this turn, on a line of its own, see [Activity](#activity) | off |

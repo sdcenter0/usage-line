@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.6.0 (2026-12-09)
+
+- New items: `speed` (the last reply's output tokens a second, timed from its first streamed token), `compactions` (times the conversation was compacted), `behind` (commits to pull) and `conflicts` (files with merge conflicts, in the alert color).
+- `branch` is drawn in the warn color on `main` or `master`.
+- The `dev` preset adds `behind` and `conflicts` after the other git items.
+- Each item draws itself from one table, after one read of what the shown items need.
+
 ## 0.5.3 (2026-12-09)
 
 - Each setting is defined once, and `/usage-line set`, its help, the checklist keys and the saved look all read that one definition. `/usage-line set` now lists the settings in the checklist's order.
