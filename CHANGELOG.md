@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.2 (2026-12-09)
+
+- `/clear` and a resume end the old conversation's tools and todos lines and its `last-turn` and `cache` figures; the effort stays.
+- The row's height is measured the way the terminal wraps it, at spaces and with wide characters as two columns, so the activity lines no longer take room a wrapped row needs.
+- The checklist measures its title, items and hint the same way, from the same list it draws.
+
 ## 0.5.1 (2026-12-09)
 
 - The checklist has a Model row: `m` model, `e` effort, `g` badge and `a` pace, as `/usage-line set` sets them.
