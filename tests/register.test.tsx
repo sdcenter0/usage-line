@@ -516,6 +516,32 @@ test('the checklist has keys for model, effort, badge and pace', async ($, on) =
   expect((saved.get('config') as { look: object }).look).toEqual({ model: 'id', effort: 'symbol', badge: 'off', pace: 'color' })
 })
 
+test('every checklist key steps its setting to a value set takes, in the order set lists them', async ($, on) => {
+  const saved = session(on)
+  await $.command.run(run(''))
+  const ui = await $.ui.mount(CHECKLIST as never)
+  const keys = ['bar', 'width', 'sep', 'numbers', 'reset', 'labels', 'colors', 'model', 'effort', 'badge', 'pace']
+  for (const key of keys) await ui.press({ key: `look-${key}` })
+  await ui.unmount()
+  const look = (saved.get('config') as { look: Record<string, string> }).look
+  expect(Object.keys(look)).toEqual(keys)
+  expect(look).toEqual({
+    bar: 'solid', width: '10', sep: 'pipe', numbers: 'left', reset: 'inline', labels: 'dim', colors: 'off',
+    model: 'id', effort: 'symbol', badge: 'off', pace: 'color',
+  })
+  const words = Object.entries(look).map(([key, value]) => `${key}=${value}`).join(' ')
+  const result = await $.command.run(run(`set ${words}`))
+  expect(result.text?.startsWith('Not set')).toBe(false)
+  const listed = (result.text ?? '').split('\n').filter(line => / [*] /.test(line)).map(line => line.trim().split('=')[0])
+  expect(listed).toEqual(keys)
+})
+
+test('set refuses a name that is not a setting, the object\'s own included', async ($, on) => {
+  session(on)
+  const result = await $.command.run(run('set constructor=1 toString=x hasOwnProperty=on'))
+  expect(result.text?.startsWith('Not set: constructor=1: unknown setting constructor; toString=x: unknown setting toString;')).toBe(true)
+})
+
 test('the checklist pages by the rows its head wraps to', async ($, on) => {
   session(on)
   await $.command.run(run(''))
