@@ -1,6 +1,6 @@
 {
   "name": "usage-line",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Configurable, themeable info row under the prompt: model, context, 5-hour and weekly usage and more; /usage-line sets items and look",
   "author": { "name": "sdcenter0", "url": "https://github.com/sdcenter0" },
   "homepage": "https://github.com/sdcenter0/usage-line",

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 (2026-12-09)
+
+- The checklist has a Model row: `m` model, `e` effort, `g` badge and `a` pace, as `/usage-line set` sets them.
+- The checklist pages by the rows its parts and items wrap to at the band's width, so a narrow terminal no longer pushes items out of view.
+- What another mod draws in the status line now stays, above the row, as a `statusLine` command's output does.
+- The activity lines count the rows the row wraps to, so they no longer push past the status line's room.
+
 ## 0.5.0 (2026-12-09)
 
 - Activity lines under the row, each its own item and off by default: `tools` (calls running and done this turn, `◐ Edit: register.tsx · ✓ Read ×3`), `agents` (subagents at work, with what they report and for how long) and `todos` (the task in progress and the count done).
