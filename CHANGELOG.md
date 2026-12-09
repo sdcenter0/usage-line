@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0 (2026-12-09)
+
+- Activity lines under the row, each its own item and off by default: `tools` (calls running and done this turn, `◐ Edit: register.tsx · ✓ Read ×3`), `agents` (subagents at work, with what they report and for how long) and `todos` (the task in progress and the count done).
+- The `dev` preset turns them on; new palette color `color.activity`.
+
 ## 0.4.0 (2026-12-09)
 
 - The model shows as a name (`Opus 5.5`), and with the effort as one badge: `[Opus 5.5 ◑ high]`. The effort's circle fills with the level, from `○ low` to `● max`.

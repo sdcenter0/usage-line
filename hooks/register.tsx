@@ -33,6 +33,9 @@ const ITEMS = {
   cache: { isOn: false, about: 'prompt cache hit rate of the last request' },
   cost: { isOn: false, about: 'session cost estimate' },
   version: { isOn: false, about: 'Claude Code version' },
+  tools: { isOn: false, about: 'tools running and done this turn, on a line of its own' },
+  agents: { isOn: false, about: 'subagents running, on a line of its own' },
+  todos: { isOn: false, about: 'the task in progress and the count done, on a line of its own' },
 } as const
 
 type Item = keyof typeof ITEMS
@@ -43,8 +46,11 @@ const PRESETS: Record<string, { about: string; items: readonly Item[] }> = {
   default: { about: 'model, context and plan limits', items: ['model', 'effort', 'context', 'tokens', '5h', '5h-reset', 'weekly', 'weekly-reset'] },
   minimal: { about: 'just the numbers', items: ['context', '5h', 'weekly'] },
   dev: {
-    about: 'sandbox and git first',
-    items: ['sandbox', 'branch', 'changes', 'unpushed', 'model', 'effort', 'context', 'tokens', '5h', '5h-reset', 'weekly', 'weekly-reset'],
+    about: 'sandbox and git first, activity under the row',
+    items: [
+      'sandbox', 'branch', 'changes', 'unpushed', 'model', 'effort', 'context', 'tokens', '5h', '5h-reset', 'weekly', 'weekly-reset',
+      'tools', 'agents', 'todos',
+    ],
   },
   full: { about: 'everything', items: [] },
 }
@@ -55,6 +61,9 @@ type Shown = Record<Item, boolean>
 const ITEM_NAMES = Object.keys(ITEMS) as Item[]
 
 const isItem = (name: string): name is Item => name in ITEMS
+
+// The items drawn on lines of their own under the row, not in it.
+const ACTIVITY_ITEMS: readonly Item[] = ['tools', 'agents', 'todos']
 
 const defaults = (): Shown =>
   Object.fromEntries(ITEM_NAMES.map(name => [name, ITEMS[name].isOn])) as Shown
@@ -104,6 +113,7 @@ const COLOR_KEYS = {
   muted: 'tokens, countdowns, version, separators (default: dim)',
   track: 'empty part of solid and smooth bars',
   compact: 'auto-compact marker on the context bar',
+  activity: 'tools, agents and todos lines',
   warn: `a bar at or over warn=`,
   alert: `a bar at or over alert=`,
 } as const
@@ -163,6 +173,7 @@ const baseLook = (): Look => ({
     stats: '#8fbcbb',
     track: '#3b4252',
     compact: '#eceff4',
+    activity: '#b5bfe2',
     warn: 'yellow',
     alert: 'red',
   },
@@ -203,7 +214,7 @@ const THEMES: Record<string, { about: string; settings: Settings }> = {
     about: 'darker hues for light terminal backgrounds',
     settings: palette({
       sandbox: '#3b6ea5', model: '#8a6d00', git: '#2e7d32', session: '#00838f', context: '#c2410c',
-      '5h': '#be185d', weekly: '#7c3aed', spend: '#b45309', stats: '#0f766e', track: '#d8dee9', compact: '#1f2937',
+      '5h': '#be185d', weekly: '#7c3aed', spend: '#b45309', stats: '#0f766e', track: '#d8dee9', compact: '#1f2937', activity: '#1d4ed8',
       warn: '#b45309', alert: '#dc2626',
     }),
   },
@@ -211,7 +222,7 @@ const THEMES: Record<string, { about: string; settings: Settings }> = {
     about: 'Catppuccin Mocha colors',
     settings: palette({
       sandbox: '#89b4fa', model: '#f9e2af', git: '#a6e3a1', session: '#89dceb', context: '#fab387',
-      '5h': '#f5c2e7', weekly: '#cba6f7', spend: '#eba0ac', stats: '#94e2d5', track: '#45475a',
+      '5h': '#f5c2e7', weekly: '#cba6f7', spend: '#eba0ac', stats: '#94e2d5', track: '#45475a', activity: '#b4befe',
       warn: '#f9e2af', alert: '#f38ba8',
     }),
   },
@@ -219,7 +230,7 @@ const THEMES: Record<string, { about: string; settings: Settings }> = {
     about: 'Dracula colors',
     settings: palette({
       sandbox: '#6272a4', model: '#f1fa8c', git: '#50fa7b', session: '#8be9fd', context: '#ffb86c',
-      '5h': '#ff79c6', weekly: '#bd93f9', spend: '#ffb86c', stats: '#8be9fd', track: '#44475a',
+      '5h': '#ff79c6', weekly: '#bd93f9', spend: '#ffb86c', stats: '#8be9fd', track: '#44475a', activity: '#f8f8f2',
       warn: '#f1fa8c', alert: '#ff5555',
     }),
   },
@@ -227,7 +238,7 @@ const THEMES: Record<string, { about: string; settings: Settings }> = {
     about: 'Gruvbox dark colors',
     settings: palette({
       sandbox: '#83a598', model: '#fabd2f', git: '#b8bb26', session: '#8ec07c', context: '#fe8019',
-      '5h': '#d3869b', weekly: '#b16286', spend: '#d65d0e', stats: '#8ec07c', track: '#504945',
+      '5h': '#d3869b', weekly: '#b16286', spend: '#d65d0e', stats: '#8ec07c', track: '#504945', activity: '#ebdbb2',
       warn: '#fabd2f', alert: '#fb4934',
     }),
   },
@@ -235,7 +246,7 @@ const THEMES: Record<string, { about: string; settings: Settings }> = {
     about: 'Tokyo Night colors',
     settings: palette({
       sandbox: '#7aa2f7', model: '#e0af68', git: '#9ece6a', session: '#7dcfff', context: '#ff9e64',
-      '5h': '#bb9af7', weekly: '#9d7cd8', spend: '#ff9e64', stats: '#73daca', track: '#3b4261',
+      '5h': '#bb9af7', weekly: '#9d7cd8', spend: '#ff9e64', stats: '#73daca', track: '#3b4261', activity: '#c0caf5',
       warn: '#e0af68', alert: '#f7768e',
     }),
   },
@@ -529,6 +540,141 @@ async function readGit($: EngineInterface): Promise<Git | undefined> {
   return { branch, changes: files.length, ahead }
 }
 
+// ---------------------------------------------------------------------------
+// Activity: what the main loop's tools, its subagents and its task list are
+// doing. Tools come from each step's response, so nothing hooks a tool call;
+// agents from `$.agent.list()`; tasks from the task tools' calls.
+
+const AGENT_REFRESH_MS = 5_000
+// Shown on the tools line: the running calls, then the most used finished ones.
+const MAX_RUNNING = 2
+const MAX_DONE = 3
+const MAX_AGENTS = 2
+
+type ToolRun = { name: string; target: string }
+// A task: `id` is the task tools' own, absent on a `TodoWrite` list's.
+// `isNew` marks one `TaskCreate` asked for whose result is not read yet.
+type Task = { id?: string; content: string; active?: string; status: string; isNew?: boolean }
+
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' ? (value as Record<string, unknown>) : {}
+const text = (value: unknown): string | undefined =>
+  typeof value === 'string' && value.trim() !== '' ? value : undefined
+
+// One line of model-written text, fit for the row: control characters out,
+// whitespace folded, cut to `max` characters.
+const oneLine = (value: string, max: number): string => {
+  const flat = value.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').replace(/\s+/g, ' ').trim()
+
+  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
+}
+
+const baseName = (path: string): string => path.split(/[\\/]/).filter(Boolean).pop() ?? path
+
+// A tool as the row names it (`mcp__server__tool` is `tool`), and what it works
+// on: a file name, a command, a pattern, a host.
+function toolRun(name: string, input: unknown): ToolRun {
+  const args = record(input)
+  const shown = /^mcp__.+__.+$/.test(name) ? name.split('__').pop() ?? name : name
+  const path = text(args.file_path) ?? text(args.notebook_path)
+  const url = text(args.url)
+  let host: string | undefined
+  try {
+    host = url ? new URL(url).host : undefined
+  } catch {
+    host = undefined
+  }
+  const target = path ? baseName(path)
+    : text(args.command) ?? text(args.pattern) ?? host ?? text(args.query) ?? text(args.description) ?? ''
+
+  return { name: shown, target: oneLine(target, 24) }
+}
+
+// Applies a task tool's call to the list: `TodoWrite` carries the whole list,
+// `TaskCreate` adds one (its id comes with its result, see `readTaskIds`),
+// `TaskUpdate` changes one by id.
+function applyTaskCall(tasks: Task[], name: string, input: unknown): Task[] {
+  const args = record(input)
+  if (name === 'TodoWrite' && Array.isArray(args.todos)) {
+    return args.todos.map((todo): Task => {
+      const one = record(todo)
+      return { content: text(one.content) ?? '', active: text(one.activeForm), status: text(one.status) ?? 'pending' }
+    })
+  }
+  if (name === 'TaskCreate') {
+    const subject = text(args.subject)
+    return subject ? [...tasks, { content: subject, active: text(args.activeForm), status: 'pending', isNew: true }] : tasks
+  }
+  if (name === 'TaskUpdate') {
+    const id = String(args.taskId ?? '')
+    return tasks.flatMap(task => {
+      if (task.id !== id) return [task]
+      if (args.status === 'deleted') return []
+      return [{
+        ...task,
+        status: text(args.status) ?? task.status,
+        content: text(args.subject) ?? task.content,
+        active: text(args.activeForm) ?? task.active,
+      }]
+    })
+  }
+
+  return tasks
+}
+
+const TASK_CREATED = /^Task #(\d+) created successfully/
+
+// Gives tasks created by the last step their ids, from its `TaskCreate`
+// results: the subject the call gave, and the id its result names. A create
+// with no such result (refused, failed) made no task, so it is dropped.
+async function readTaskIds($: EngineInterface, tasks: Task[]): Promise<Task[]> {
+  const messages = await $.session.messages({ as: 'api', last: 4 }).catch(() => [])
+  const subjects = new Map<string, string>()
+  const ids = new Map<string, string>()
+  for (const message of Array.isArray(messages) ? messages : []) {
+    for (const block of message.content ?? []) {
+      const one = record(block)
+      if (one.type === 'tool_use' && one.name === 'TaskCreate') {
+        const subject = text(record(one.input).subject)
+        if (subject && typeof one.id === 'string') subjects.set(one.id, subject)
+      }
+      if (one.type === 'tool_result' && typeof one.tool_use_id === 'string') {
+        const body = typeof one.content === 'string'
+          ? one.content
+          : Array.isArray(one.content) ? one.content.map(part => text(record(part).text) ?? '').join('') : ''
+        const id = TASK_CREATED.exec(body)?.[1]
+        const subject = subjects.get(one.tool_use_id)
+        if (id && subject) ids.set(subject, id)
+      }
+    }
+  }
+
+  return tasks.flatMap(task => {
+    if (!task.isNew) return [task]
+    const id = ids.get(task.content)
+
+    return id === undefined ? [] : [{ id, content: task.content, active: task.active, status: task.status }]
+  })
+}
+
+// Subagents still at work, oldest first.
+async function activeAgents($: EngineInterface) {
+  const list = await $.agent.list().catch(() => [])
+
+  return list
+    .filter(agent => agent.status === 'running' || agent.status === 'pending' || agent.status === 'waiting')
+    .sort((a, b) => a.startTime - b.startTime)
+}
+
+// `42s`, `2m15s`, `1h3m`.
+const elapsed = (ms: number): string => {
+  const seconds = Math.max(0, Math.floor(ms / 1000))
+  const minutes = Math.floor(seconds / 60)
+  const hours = Math.floor(minutes / 60)
+
+  return hours > 0 ? `${hours}h${minutes % 60}m` : minutes > 0 ? `${minutes}m${seconds % 60}s` : `${seconds}s`
+}
+
 const span = (ms: number): string => {
   const minutes = Math.floor(ms / 60_000)
   const hours = Math.floor(minutes / 60)
@@ -678,6 +824,23 @@ export const register: Register = on => {
   let git: Git | undefined
   // The auto-compact point, read with git rather than on every redraw.
   let compaction: Compaction | undefined
+  // The main loop's tool calls this turn: those its last step asked for, still
+  // running, and how many of each finished.
+  let running: ToolRun[] = []
+  const finished = new Map<string, number>()
+  // The task list as the task tools' calls left it.
+  let tasks: Task[] = []
+  // Whether the agents line is on, as the last drawing found it, and whether
+  // the last look found agents at work, so their line clears once.
+  let isAgentsShown = false
+  let hadAgents = false
+  // Whether the last step called TaskCreate, whose ids come with its results.
+  let isCreating = false
+  // The calls of the last step are done once the next step starts or the turn ends.
+  const finishTools = () => {
+    for (const run of running) finished.set(run.name, (finished.get(run.name) ?? 0) + 1)
+    running = []
+  }
 
   on('session.start', async ($, e, next) => {
     await $.command.register({
@@ -694,6 +857,14 @@ export const register: Register = on => {
         $.ui.invalidate('ui.render')
       })
     })
+    // While subagents work, redraw every few seconds for their time and progress.
+    $.clock.every(AGENT_REFRESH_MS, () => {
+      if (!isAgentsShown) return
+      void activeAgents($).then(agents => {
+        if (agents.length > 0 || hadAgents) $.ui.invalidate('ui.render')
+        hadAgents = agents.length > 0
+      })
+    })
 
     return next(e)
   })
@@ -705,8 +876,21 @@ export const register: Register = on => {
       lastEffort = String(e.effort)
       $.ui.invalidate('ui.render')
     }
+    // A main-loop step carries the results of the last one's calls: those ran.
+    if (e.agentId === undefined && (running.length > 0 || isCreating)) {
+      finishTools()
+      if (isCreating) tasks = await readTaskIds($, tasks)
+      isCreating = false
+      $.ui.invalidate('ui.render')
+    }
 
     const result = yield* next(e)
+    if (e.agentId === undefined && result.toolUses.length > 0) {
+      running = result.toolUses.map(use => toolRun(use.name, use.input))
+      for (const use of result.toolUses) tasks = applyTaskCall(tasks, use.name, use.input)
+      isCreating = result.toolUses.some(use => use.name === 'TaskCreate')
+      $.ui.invalidate('ui.render')
+    }
     if (e.agentId === undefined && result.usage) {
       const used = result.usage
       lastStep = {
@@ -719,6 +903,28 @@ export const register: Register = on => {
     }
 
     return result
+  })
+
+  // A new prompt starts the tools line over.
+  on('turn.start', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      running = []
+      finished.clear()
+      $.ui.invalidate('ui.render')
+    }
+
+    return next(e)
+  })
+
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined) {
+      finishTools()
+      if (isCreating) tasks = await readTaskIds($, tasks)
+      isCreating = false
+      $.ui.invalidate('ui.render')
+    }
+
+    return next(e)
   })
 
   // After each turn, and when a window moves a point: redraw.
@@ -1109,7 +1315,58 @@ export const register: Register = on => {
     if (shown.cost && usage.cost) add('cost', colored('stats', `$${usage.cost.usd.toFixed(2)}`))
     if (shown.version) add('version', <Text {...mutedProps}>v{(await $.session.version()).version}</Text>)
 
-    const drawn = order.filter(name => segments.has(name))
+    // Activity: lines of their own under the row, in the order of their items.
+    const lines = new Map<Item, JSX.Element>()
+    const between = separator(look)
+    const marks = ascii
+      ? { running: '*', done: '+', current: '>', times: 'x', more: '+' }
+      : { running: '◐', done: '✓', current: '▸', times: '×', more: '+' }
+    const joined = (pieces: JSX.Element[]) => (
+      <Text>{pieces.map((piece, i) => <Text>{i > 0 && <Text {...mutedProps}>{between}</Text>}{piece}</Text>)}</Text>
+    )
+    if (shown.tools && (running.length > 0 || finished.size > 0)) {
+      const calls = running.slice(-MAX_RUNNING).map(run => (
+        <Text>
+          <Text color={hue('activity')}>{marks.running} {run.name}</Text>
+          {run.target ? <Text {...mutedProps}>: {run.target}</Text> : null}
+        </Text>
+      ))
+      const counts = [...finished].sort((a, b) => b[1] - a[1])
+      const past = counts.slice(0, MAX_DONE).map(([name, count]) => (
+        <Text {...mutedProps}>{marks.done} {name}{count > 1 ? ` ${marks.times}${count}` : ''}</Text>
+      ))
+      const hidden = Math.max(0, running.length - MAX_RUNNING) + Math.max(0, counts.length - MAX_DONE)
+      if (hidden > 0) past.push(<Text {...mutedProps}>{marks.more}{hidden} more</Text>)
+      lines.set('tools', joined([...calls, ...past]))
+    }
+    isAgentsShown = shown.agents
+    if (shown.agents) {
+      const agents = await activeAgents($)
+      if (agents.length > 0) {
+        const pieces = agents.slice(0, MAX_AGENTS).map(agent => (
+          <Text>
+            <Text color={hue('activity')}>{marks.running} {oneLine(agent.type, 24)}</Text>
+            <Text {...mutedProps}>: {oneLine(agent.label.split('\n')[0] ?? '', 40)} ({elapsed(now - agent.startTime)})</Text>
+          </Text>
+        ))
+        if (agents.length > MAX_AGENTS) pieces.push(<Text {...mutedProps}>{marks.more}{agents.length - MAX_AGENTS} more</Text>)
+        lines.set('agents', joined(pieces))
+      }
+    }
+    if (shown.todos) {
+      const doneCount = tasks.filter(task => task.status === 'completed').length
+      const current = tasks.find(task => task.status === 'in_progress') ?? tasks.find(task => task.status === 'pending')
+      if (current && doneCount < tasks.length) {
+        lines.set('todos',
+          <Text>
+            <Text color={hue('activity')}>{marks.current} {oneLine(current.status === 'in_progress' ? current.active ?? current.content : current.content, 60)}</Text>
+            <Text {...mutedProps}> ({doneCount}/{tasks.length})</Text>
+          </Text>,
+        )
+      }
+    }
+
+    const drawn = order.filter(name => segments.has(name) && !ACTIVITY_ITEMS.includes(name))
     // The badge: an effort drawn right after the model joins it.
     const at = drawn.indexOf('model')
     if (look.badge && model !== undefined && effort !== undefined && at >= 0 && drawn[at + 1] === 'effort') {
@@ -1117,26 +1374,19 @@ export const register: Register = on => {
       drawn.splice(at + 1, 1)
     }
     const parts = drawn.map(name => segments.get(name) as JSX.Element)
-    if (parts.length === 0) return e.props.text ? next(e) : <Box />
+    // What room the status line has goes to the row first, then the activity
+    // lines in order.
+    const room = Math.max(0, e.props.maxRows - (e.props.text ? 1 : 0) - (parts.length > 0 ? 1 : 0))
+    const below = order.filter(name => lines.has(name)).slice(0, room).map(name => <Box>{lines.get(name)}</Box>)
+    if (parts.length === 0 && below.length === 0) return e.props.text ? next(e) : <Box />
 
-    const between = separator(look)
-    const row = (
-      <Text>
-        {parts.map((part, i) => (
-          <Text>
-            {i > 0 && <Text {...mutedProps}>{between}</Text>}
-            {part}
-          </Text>
-        ))}
-      </Text>
-    )
-
-    if (!e.props.text) return <Box>{row}</Box>
+    const row = parts.length > 0 ? <Box>{joined(parts)}</Box> : null
 
     return (
       <Box flexDirection="column">
-        {await next(e)}
-        <Box>{row}</Box>
+        {e.props.text ? await next(e) : null}
+        {row}
+        {below}
       </Box>
     )
   })
